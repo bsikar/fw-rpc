@@ -43,9 +43,10 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
             const got = try self.inbox.next(self.wire) orelse return .idle;
             switch (got.kind) {
                 Kind.hello => {
-                    self.peer_caps = try link.admit(self.wire, got.payload, tx);
+                    const caps = try link.admit(self.wire, got.payload, tx);
                     const hello: envelope.Hello = .{ .caps = self.caps };
                     try link.post(self.wire, envelope.Hello, Kind.hello, hello, tx);
+                    self.peer_caps = caps;
                     return .greeted;
                 },
                 Kind.request => {

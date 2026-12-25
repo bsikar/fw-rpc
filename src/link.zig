@@ -84,9 +84,15 @@ pub const Inbox = struct {
         self.have -= self.used;
         self.used = 0;
 
-        if (from.poll() != 0) self.have += try from.receive(self.buf[self.have..]);
+        if (self.buf.len < frame.Header.bytes) return error.NoSpace;
+        if (from.poll() != 0) {
+            const avail = self.buf.len - self.have;
+            const got_len = try from.receive(self.buf[self.have..]);
+            if (got_len > avail) return error.BadMessage;
+            self.have += got_len;
+        }
 
-        const room = self.buf.len -| frame.Header.bytes;
+        const room = self.buf.len - frame.Header.bytes;
         const got = frame.split(self.buf[0..self.have], room) catch |err| switch (err) {
             error.Truncated => return null,
             else => return err,

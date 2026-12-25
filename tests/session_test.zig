@@ -307,3 +307,77 @@ test "callBytes rolls back pending slot cleanly when transport write fails" {
     try testing.expectError(error.LinkDown, client.callBytes(1, "abc", 7, &tx));
     try testing.expectEqual(@as(usize, 0), client.pending.count());
 }
+
+test "client refuses unsolicited events and responses before handshake completes" {
+    var rig: Rig = undefined;
+    rig.init();
+
+    try rig.toClient(Env.Event, rpc.Kind.event, .{ .topic = 1, .payload = "early" });
+    try testing.expectError(error.NotReady, rig.client.poll(&rig.tx));
+    try testing.expectEqual(null, rig.client.peer_caps);
+
+    try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = 1, .result = .{ .ok = "" } });
+    try testing.expectError(error.NotReady, rig.client.poll(&rig.tx));
+    try testing.expectEqual(null, rig.client.peer_caps);
+}
+
+test "server does not mark peer_caps ready when sending its hello reply fails" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.toServer(rpc.Hello, rpc.Kind.hello, .{ .caps = service.caps.client });
+
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try testing.expectEqual(null, rig.server.peer_caps);
+
+    // A subsequent valid handshake with a full tx buffer succeeds cleanly.
+    try rig.toServer(rpc.Hello, rpc.Kind.hello, .{ .caps = service.caps.client });
+    try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
+    try testing.expectEqual(service.caps.client, rig.server.peer_caps.?);
+}
+
+test "client request id wraps across u32 max while skipping in-flight ids" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+
+    rig.client.pending.next_id = std.math.maxInt(u32) - 1;
+    const args: service.Add = .{ .a = 3, .b = 4 };
+    const id_a = try rig.client.call(service.Add, Method.add, args, 10, &rig.tx);
+    const id_b = try rig.client.call(service.Add, Method.add, args, 20, &rig.tx);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32) - 1), id_a);
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), id_b);
+
+    // Free id_a while id_b (u32 max) remains in flight; next call wraps cleanly to 0.
+    try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = id_a, .result = .{ .ok = "" } });
+    try testing.expectEqual(@as(usize, 10), (try rig.client.poll(&rig.tx)).?.response.waiter);
+
+    const id_c = try rig.client.call(service.Add, Method.add, args, 30, &rig.tx);
+    try testing.expectEqual(@as(u32, 0), id_c);
+
+    // Answer id_c, force next_id back to u32 max (still in flight), and verify collision skip to 0.
+    try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = id_c, .result = .{ .ok = "" } });
+    try testing.expectEqual(@as(usize, 30), (try rig.client.poll(&rig.tx)).?.response.waiter);
+
+    rig.client.pending.next_id = std.math.maxInt(u32);
+    const id_d = try rig.client.call(service.Add, Method.add, args, 40, &rig.tx);
+    try testing.expectEqual(@as(u32, 0), id_d);
+    try testing.expectEqual(@as(usize, 2), rig.client.pending.count());
+}
+
+test "malformed response union tag fails closed without freeing in-flight pending slot" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+    const id = try rig.client.call(service.Add, Method.add, .{ .a = 1, .b = 2 }, 55, &rig.tx);
+
+    // Craft a response frame with valid request id but bogus ResultTag = 0x7F.
+    var raw: [rpc.frame.Header.bytes + 5]u8 = undefined;
+    (rpc.frame.Header{ .length = 5, .kind = rpc.Kind.response }).write(raw[0..rpc.frame.Header.bytes]);
+    std.mem.writeInt(u32, raw[rpc.frame.Header.bytes..][0..4], id, .little);
+    raw[rpc.frame.Header.bytes + 4] = 0x7F;
+    try rig.loop.b().send(&raw);
+
+    try testing.expectError(error.BadTag, rig.client.poll(&rig.tx));
+    try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
+}

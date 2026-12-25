@@ -202,3 +202,25 @@ test "a queue whose messages cannot be packed is refused at init" {
         Link.init(fine.queue(), fine.queue(), &scratch[0], scratch[1][0..5]),
     );
 }
+
+test "zero-length queue send is a clean no-op when healthy and fails when broken" {
+    var end: End = .{};
+    try end.init();
+    const wire = end.link.transport();
+
+    try wire.send("");
+    try testing.expectEqual(@as(usize, 0), end.out.queue().waiting());
+
+    // Inject a bad message with used == 0 into end.in; receive reports BadMessage and sticks.
+    var bad_msg: [message_bytes]u8 = @splat(0);
+    try end.in.queue().send(&bad_msg);
+    var into: [4]u8 = undefined;
+    try testing.expectError(error.BadMessage, wire.receive(&into));
+    try testing.expectError(error.BadMessage, wire.send(""));
+
+    // Reset clears failure and drains queued bad messages.
+    end.link.reset();
+    try testing.expectEqual(@as(usize, 0), wire.poll());
+    try wire.send("ab");
+    try testing.expectEqual(@as(usize, 1), end.out.queue().waiting());
+}

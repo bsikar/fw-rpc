@@ -92,6 +92,7 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
                     return .{ .ready = self.peer_caps.? };
                 },
                 Kind.response => {
+                    if (self.peer_caps == null) return error.NotReady;
                     const response = try codec.decode(Env.Response, got.payload);
                     const waiter = try self.pending.take(response.id);
                     return .{ .response = .{
@@ -100,7 +101,10 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
                         .result = response.result,
                     } };
                 },
-                Kind.event => return .{ .event = try codec.decode(Env.Event, got.payload) },
+                Kind.event => {
+                    if (self.peer_caps == null) return error.NotReady;
+                    return .{ .event = try codec.decode(Env.Event, got.payload) };
+                },
                 Kind.fault => return link.refusal(got.payload),
                 else => return error.Unexpected,
             }
