@@ -131,18 +131,25 @@ pub const cases = .{
     } },
 };
 
+/// Parse whitespace-delimited hex byte pairs (tolerating LF, Windows CRLF, and tabs).
+pub fn parseHexBytes(text: []const u8, out: []u8) error{ BadHex, NoSpace }![]u8 {
+    var count: usize = 0;
+    var pairs = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (pairs.next()) |pair| : (count += 1) {
+        if (count >= out.len) return error.NoSpace;
+        out[count] = std.fmt.parseInt(u8, pair, 16) catch return error.BadHex;
+    }
+    return out[0..count];
+}
+
 /// The bytes of `fixtures/<name>.txt`: hex pairs separated by whitespace.
 fn golden(comptime name: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(100_000);
         const text = @embedFile("fixtures/" ++ name ++ ".txt");
         var bytes: [text.len / 2]u8 = undefined;
-        var count: usize = 0;
-        var pairs = std.mem.tokenizeAny(u8, text, " \n");
-        while (pairs.next()) |pair| : (count += 1) {
-            bytes[count] = std.fmt.parseInt(u8, pair, 16) catch @compileError(name ++ ": bad hex");
-        }
-        const frame = bytes[0..count].*;
+        const parsed = parseHexBytes(text, &bytes) catch @compileError(name ++ ": bad hex");
+        const frame = parsed[0..parsed.len].*;
         return &frame;
     }
 }

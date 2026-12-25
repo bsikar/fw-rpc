@@ -51,3 +51,15 @@ test "a decoded golden frame encodes back to the same bytes" {
 test "no fixture has gone missing" {
     try testing.expectEqual(@as(usize, 15), messages.cases.len);
 }
+
+test "golden hex fixture parser handles Windows CRLF and tab separators identically" {
+    const lf = "00 00 00 00\n01 00\n";
+    const crlf = "00\t00 00 00\r\n01 00\r\n";
+    var a: [16]u8 = undefined;
+    var b: [16]u8 = undefined;
+    const pa = try messages.parseHexBytes(lf, &a);
+    const pb = try messages.parseHexBytes(crlf, &b);
+    try testing.expectEqualSlices(u8, pa, pb);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x00, 0x01, 0x00 }, pb);
+    try testing.expectError(error.BadHex, messages.parseHexBytes("ZZ", &a));
+}

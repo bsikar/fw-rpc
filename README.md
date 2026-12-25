@@ -63,8 +63,24 @@ flushing queues (`QueueTransport.reset()`) or rewriting both ring headers on
 the formatting core before calling `RingTransport.reset()`, re-initializing
 `Client`/`Server`, failing in-flight waiters, and re-running the handshake.
 
+
+## Usage
+
+Pin in `build.zig.zon` (`.fingerprint = 0x1b029be59dd8b316`, `.dependencies = .{}`)
+and import with empty dependency options to preserve Zig `0.17.0` diamond module identity:
+
+```zig
+const fw_rpc = b.dependency("fw_rpc", .{}).module("fw_rpc");
+```
+
 ## Tests
 
 Host tests cover codec/frame/envelope refusals, hand-authored hex golden
 fixtures (`tests/fixtures/`), loopback/queue/ring sessions, and seeded +
 `--fuzz` decoder/transport property suites.
+
+Run locally (Linux and Windows):
+
+```bash
+zig build test --summary all
+```
