@@ -105,3 +105,26 @@ test "two frames back to back come off one at a time" {
     try testing.expectEqual(@as(usize, 0), two.rest.len);
     try testing.expectError(error.Truncated, frame.split(two.rest, 0));
 }
+
+test "zero-length frames and extreme kind values split cleanly back to back" {
+    var wire: [2 * Header.bytes]u8 = undefined;
+    (Header{ .length = 0, .kind = 0 }).write(wire[0..Header.bytes]);
+    (Header{ .length = 0, .kind = std.math.maxInt(u16) }).write(wire[Header.bytes..][0..Header.bytes]);
+
+    const first = try frame.split(&wire, 0);
+    try testing.expectEqual(@as(u16, 0), first.kind);
+    try testing.expectEqual(@as(usize, 0), first.payload.len);
+    try testing.expectEqual(@as(usize, Header.bytes), first.rest.len);
+
+    const second = try frame.split(first.rest, 0);
+    try testing.expectEqual(std.math.maxInt(u16), second.kind);
+    try testing.expectEqual(@as(usize, 0), second.payload.len);
+    try testing.expectEqual(@as(usize, 0), second.rest.len);
+}
+
+test "frame.encode leaves output untouched when payload exceeds field max_len" {
+    var out: [frame.maxSize(Blob) + 16]u8 = @splat(0xA5);
+    const too_long = "0123456789abcdef0123456789abcdefX";
+    try testing.expectError(error.Oversize, frame.encode(Blob, 7, .{ .addr = 1, .data = too_long }, &out));
+    for (out) |byte| try testing.expectEqual(@as(u8, 0xA5), byte);
+}

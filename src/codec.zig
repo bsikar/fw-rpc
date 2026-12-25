@@ -65,7 +65,8 @@ pub fn size(comptime T: type, value: T) Error!usize {
     var total: usize = 0;
     inline for (comptime fields(T)) |field| {
         const how = comptime shape(T, field.name, field.type);
-        total += try shapeSize(how, @field(value, field.name));
+        const part = try shapeSize(how, @field(value, field.name));
+        total = std.math.add(usize, total, part) catch return error.Oversize;
     }
     return total;
 }
@@ -120,12 +121,13 @@ fn shapeSize(comptime how: Shape, value: anytype) Error!usize {
         .none => return 0,
         .bytes => |max| {
             if (value.len > max) return error.Oversize;
-            return @sizeOf(Len) + value.len;
+            return std.math.add(usize, @sizeOf(Len), value.len) catch error.Oversize;
         },
         .choice => |Union| switch (value) {
             inline else => |active, tag| {
                 const inner = comptime shape(Union, @tagName(tag), @TypeOf(active));
-                return @sizeOf(TagInt(Union)) + try shapeSize(inner, active);
+                const inner_len = try shapeSize(inner, active);
+                return std.math.add(usize, @sizeOf(TagInt(Union)), inner_len) catch error.Oversize;
             },
         },
     }

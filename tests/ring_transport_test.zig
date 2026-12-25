@@ -248,3 +248,49 @@ test "a failure stays until the header is rewritten and the transport reset" {
     try wire.send("ok");
     try testing.expectEqualSlices(u8, "ok", got[0..try wire.receive(&got)]);
 }
+
+test "every corrupted ring header field sticks as BadMessage until reset" {
+    const CorruptCase = struct { offset: usize, value: u32 };
+    const cases = [_]CorruptCase{
+        .{ .offset = Layout.At.magic, .value = 0 },
+        .{ .offset = Layout.At.version, .value = Layout.version + 1 },
+        .{ .offset = Layout.At.capacity, .value = capacity + 1 },
+        .{ .offset = Layout.At.head, .value = capacity },
+        .{ .offset = Layout.At.tail, .value = capacity },
+    };
+    for (cases) |c| {
+        var loop: Loop = .{};
+        try loop.init();
+        loop.setWord(c.offset, c.value);
+        const wire = loop.link.transport();
+        try testing.expect(wire.poll() != 0);
+        var out: [4]u8 = undefined;
+        try testing.expectError(error.BadMessage, wire.receive(&out));
+        try testing.expectError(error.BadMessage, wire.send("a"));
+        try testing.expectError(error.BadMessage, wire.send(""));
+
+        const r = try rpc.Ring.init(&loop.mem);
+        r.writeHeader();
+        loop.link.reset();
+        try wire.send("ok");
+        try testing.expectEqualSlices(u8, "ok", out[0..try wire.receive(&out)]);
+    }
+}
+
+test "exact capacity minus one fills ring cleanly and one extra byte returns LinkFull without partial write" {
+    var loop: Loop = .{};
+    try loop.init();
+    const wire = loop.link.transport();
+
+    // Zero-length write succeeds without notifying.
+    try wire.send("");
+    try testing.expectEqual(@as(usize, 0), loop.signal.notifies);
+
+    const full_payload: [capacity - 1]u8 = .{ 1, 2, 3, 4, 5, 6, 7 };
+    try wire.send(&full_payload);
+    try testing.expectError(error.LinkFull, wire.send(&.{8}));
+
+    var got: [capacity]u8 = undefined;
+    try testing.expectEqualSlices(u8, &full_payload, got[0..try wire.receive(&got)]);
+    try testing.expectEqual(@as(usize, 0), wire.poll());
+}

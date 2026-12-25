@@ -146,3 +146,21 @@ test "decoded slices point into the input rather than a copy" {
     try testing.expectEqual(@intFromPtr(&in[8]), @intFromPtr(value.data.ptr));
     try testing.expectEqual(@as(usize, 3), value.data.len);
 }
+
+test "extreme u32 slice length prefixes fail as Oversize before Truncated" {
+    const huge = prefix(1) ++ prefix(std.math.maxInt(u32));
+    try testing.expectError(error.Oversize, codec.decode(Blob, &huge));
+
+    const over_by_one = prefix(1) ++ prefix(Blob.max_len.data + 1);
+    try testing.expectError(error.Oversize, codec.decode(Blob, &over_by_one));
+
+    const exact_trunc = prefix(1) ++ prefix(Blob.max_len.data) ++ [_]u8{0xAA};
+    try testing.expectError(error.Truncated, codec.decode(Blob, &exact_trunc));
+}
+
+test "trailing garbage after a complete value is rejected with Trailing" {
+    var out: [codec.maxSize(Blob) + 4]u8 = undefined;
+    const encoded = try codec.encode(Blob, .{ .addr = 7, .data = "hi" }, &out);
+    out[encoded.len] = 0x00;
+    try testing.expectError(error.Trailing, codec.decode(Blob, out[0 .. encoded.len + 1]));
+}
