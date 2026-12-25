@@ -226,3 +226,98 @@ test "fuzz: frames are refused or decode canonically, alone and in a session" {
     const seeds = comptime fuzz_corpus.all(&corpus);
     try testing.fuzz({}, one, .{ .corpus = &seeds });
 }
+
+test "adversarial: Inbox reassembles multi-frame streams identically across 1-byte and random chunk splits" {
+    const ChunkTransport = struct {
+        data: []const u8,
+        pos: usize = 0,
+        chunk: usize = 1,
+
+        fn transport(self: *@This()) rpc.Transport {
+            return .{ .ctx = self, .vtable = &.{
+                .send = send,
+                .receive = receive,
+                .poll = poll,
+            } };
+        }
+        fn send(_: *anyopaque, _: []const u8) rpc.Transport.Error!void {}
+        fn receive(ctx: *anyopaque, into: []u8) rpc.Transport.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const rem = self.data.len - self.pos;
+            const take = @min(into.len, @min(rem, self.chunk));
+            @memcpy(into[0..take], self.data[self.pos .. self.pos + take]);
+            self.pos += take;
+            return take;
+        }
+        fn poll(ctx: *anyopaque) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.data.len - self.pos;
+        }
+    };
+
+    var stream: [512]u8 = undefined;
+    var stream_len: usize = 0;
+    for (corpus[0..6]) |f| {
+        @memcpy(stream[stream_len..][0..f.len], f);
+        stream_len += f.len;
+    }
+
+    for ([_]usize{ 1, 2, 3, 5, 7, 13, 64 }) |chunk_sz| {
+        var src = ChunkTransport{ .data = stream[0..stream_len], .chunk = chunk_sz };
+        var rx: [Limits.input]u8 = undefined;
+        var inbox = rpc.link.Inbox{ .buf = &rx };
+
+        var idx: usize = 0;
+        var guard: usize = 0;
+        while (idx < 6 and guard < 1024) : (guard += 1) {
+            if (try inbox.next(src.transport())) |got| {
+                const want = try rpc.frame.split(corpus[idx], Limits.input);
+                try testing.expectEqual(want.kind, got.kind);
+                try testing.expectEqualSlices(u8, want.payload, got.payload);
+                idx += 1;
+            }
+        }
+        try testing.expectEqual(@as(usize, 6), idx);
+    }
+}
+
+test "adversarial: u32 max header length fails closed as Oversize and stays sticky in Inbox" {
+    var ab: [64]u8 = undefined;
+    var ba: [64]u8 = undefined;
+    var loop = rpc.Loopback.init(&ab, &ba);
+    const max_hdr = [_]u8{ 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0xAA, 0xBB };
+    try loop.a().send(&max_hdr);
+
+    var rx: [32]u8 = undefined;
+    var inbox = rpc.link.Inbox{ .buf = &rx };
+    try testing.expectError(error.Oversize, inbox.next(loop.b()));
+    try testing.expectError(error.Oversize, inbox.next(loop.b()));
+}
+
+test "adversarial: corrupted shared-memory Ring headers stick as BadMessage until reset" {
+    const mock_signal = @import("mock_signal.zig");
+    var a_to_b: [rpc.ring.Layout.header_bytes + 32]u8 align(4) = undefined;
+    var b_to_a: [rpc.ring.Layout.header_bytes + 32]u8 align(4) = undefined;
+    const out_ring = try rpc.ring.Ring.init(&a_to_b);
+    const in_ring = try rpc.ring.Ring.init(&b_to_a);
+    out_ring.writeHeader();
+    in_ring.writeHeader();
+
+    var sig: mock_signal.MockSignal = .{};
+    var rt = rpc.RingTransport.init(out_ring, in_ring, sig.signal());
+    const wire = rt.transport();
+
+    // Corrupt head == capacity (out of bounds) in incoming ring header.
+    in_ring.publishHead(in_ring.capacity());
+    try testing.expect(wire.poll() != 0);
+    var dst: [16]u8 = undefined;
+    try testing.expectError(error.BadMessage, wire.receive(&dst));
+    // Sticky even after repairing header without calling reset().
+    in_ring.writeHeader();
+    try testing.expectError(error.BadMessage, wire.receive(&dst));
+    try testing.expectError(error.BadMessage, wire.send("hi"));
+
+    // Clean recovery only after explicit reset().
+    rt.reset();
+    try wire.send("hi");
+}

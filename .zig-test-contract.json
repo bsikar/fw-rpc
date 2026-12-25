@@ -55,5 +55,5 @@
     "tests/service.zig",
     "tests/session_test.zig"
   ],
-  "minimum_tests": 133
+  "minimum_tests": 137
 }
