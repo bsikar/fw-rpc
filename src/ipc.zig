@@ -207,6 +207,8 @@ pub fn carvePair(mem: []align(4) u8) Ring.InitError!struct { tx: []align(4) u8, 
     const raw_mid = mem.len / 2;
     const mid = std.mem.alignBackward(usize, raw_mid, Layout.line);
     if (mid < min_ring or mem.len - mid < min_ring) return error.RingTooSmall;
+    const max_ring: u64 = @as(u64, Layout.header_bytes) + std.math.maxInt(u32);
+    if (@as(u64, mid) > max_ring or @as(u64, mem.len - mid) > max_ring) return error.RingTooBig;
     const second: [*]align(4) u8 = @alignCast(mem[mid..].ptr);
     return .{
         .tx = mem[0..mid],
@@ -377,6 +379,7 @@ pub const Channel = struct {
     in_ring: Ring,
     ipc: IpcSignal,
     link: RingTransport = undefined,
+    bound: bool = false,
 
     pub fn init(out_mem: []align(4) u8, in_mem: []align(4) u8, ipc: IpcSignal) Ring.InitError!Channel {
         return .{
@@ -389,6 +392,7 @@ pub const Channel = struct {
     /// Bind `RingTransport` to `self.ipc`; `self` must remain pinned in memory.
     pub fn bind(self: *Channel) void {
         self.link = RingTransport.init(self.out_ring, self.in_ring, self.ipc.signal());
+        self.bound = true;
     }
 
     pub fn transport(self: *Channel) Transport {
@@ -412,6 +416,7 @@ pub const Channel = struct {
         if (out_idx.head != 0 or out_idx.tail != 0 or in_idx.head != 0 or in_idx.tail != 0) {
             return error.HeadersNotRewritten;
         }
+        if (!self.bound) self.bind();
         self.link.reset();
         _ = self.ipc.drainDoorbell();
     }

@@ -91,35 +91,43 @@ pub const Ring = struct {
 
     /// Bytes written and not yet read.
     pub fn used(self: Ring, indices: Indices) u32 {
+        const cap = self.capacity();
+        if (indices.head >= cap or indices.tail >= cap) return 0;
         if (indices.head >= indices.tail) return indices.head - indices.tail;
-        return self.capacity() - indices.tail + indices.head;
+        return cap - indices.tail + indices.head;
     }
 
     /// Bytes that can be written before the ring is full.
     pub fn free(self: Ring, indices: Indices) u32 {
-        return self.capacity() - 1 - self.used(indices);
+        return (self.capacity() - 1) -| self.used(indices);
     }
 
-    /// The index `count` bytes after `index`, for a `count` below capacity.
+    /// The index `count` bytes after `index`, modulo capacity.
     pub fn advance(self: Ring, index: u32, count: u32) u32 {
-        const to_end = self.capacity() - index;
-        return if (count >= to_end) count - to_end else index + count;
+        const sum: u64 = @as(u64, index) + count;
+        return @intCast(sum % self.capacity());
     }
 
     /// Copy `bytes` into the data starting at `index`, wrapping at the end.
     pub fn write(self: Ring, index: u32, bytes: []const u8) void {
+        if (bytes.len == 0) return;
         const data = self.mem[Layout.header_bytes..];
-        const first = @min(bytes.len, data.len - index);
-        @memcpy(data[index..][0..first], bytes[0..first]);
-        @memcpy(data[0 .. bytes.len - first], bytes[first..]);
+        const start: usize = @as(usize, index) % data.len;
+        const count = @min(bytes.len, data.len);
+        const first = @min(count, data.len - start);
+        @memcpy(data[start..][0..first], bytes[0..first]);
+        @memcpy(data[0 .. count - first], bytes[first..count]);
     }
 
     /// Copy data starting at `index` into `into`, wrapping at the end.
     pub fn copy(self: Ring, index: u32, into: []u8) void {
+        if (into.len == 0) return;
         const data = self.mem[Layout.header_bytes..];
-        const first = @min(into.len, data.len - index);
-        @memcpy(into[0..first], data[index..][0..first]);
-        @memcpy(into[first..], data[0 .. into.len - first]);
+        const start: usize = @as(usize, index) % data.len;
+        const count = @min(into.len, data.len);
+        const first = @min(count, data.len - start);
+        @memcpy(into[0..first], data[start..][0..first]);
+        @memcpy(into[first..count], data[0 .. count - first]);
     }
 
     pub fn publishHead(self: Ring, head: u32) void {

@@ -80,19 +80,22 @@ pub const Inbox = struct {
     /// too long for `buf` is `Oversize`, and stays so: the stream cannot be
     /// read past a frame that was never taken in.
     pub fn next(self: *Inbox, from: Transport) Error!?frame.Frame {
+        if (self.used > self.have or self.have > self.buf.len) return error.BadMessage;
         std.mem.copyForwards(u8, self.buf, self.buf[self.used..self.have]);
         self.have -= self.used;
         self.used = 0;
 
         if (self.buf.len < frame.Header.bytes) return error.NoSpace;
+        const room = self.buf.len - frame.Header.bytes;
+        if (self.have >= frame.Header.bytes and frame.Header.read(self.buf[0..frame.Header.bytes]).length > room) {
+            return error.Oversize;
+        }
         if (from.poll() != 0) {
             const avail = self.buf.len - self.have;
             const got_len = try from.receive(self.buf[self.have..]);
             if (got_len > avail) return error.BadMessage;
             self.have += got_len;
         }
-
-        const room = self.buf.len - frame.Header.bytes;
         const got = frame.split(self.buf[0..self.have], room) catch |err| switch (err) {
             error.Truncated => return null,
             else => return err,

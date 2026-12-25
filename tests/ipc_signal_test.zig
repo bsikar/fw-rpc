@@ -154,7 +154,8 @@ const BarrierTrace = struct {
     count: usize = 0,
 
     fn hook(ctx: ?*anyopaque) void {
-        const self: *BarrierTrace = @ptrCast(@alignCast(ctx.?));
+        const raw = ctx orelse return;
+        const self: *BarrierTrace = @ptrCast(@alignCast(raw));
         if (self.count < self.heads.len) {
             self.heads[self.count] = std.mem.readInt(u32, self.mem[Layout.At.head..][0..4], .little);
             self.tails[self.count] = std.mem.readInt(u32, self.mem[Layout.At.tail..][0..4], .little);
@@ -299,4 +300,64 @@ test "verifyNonCacheableMpu accepts MAIR 0x44 RW region and rejects cacheable or
     hw.mpu_rlar[5] = (0x2210_FFE0) | 1 | (1 << 1);
     try testing.expectError(error.CacheableOrUnmapped, ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096));
     try testing.expectEqual(@as(u32, 3), hw.mpu_rnr);
+}
+
+test "verifyNonCacheableMpu handles MAIR1 indices, partial overlaps, AP=3, and inverted regions" {
+    var hw: FakeHardware = .{};
+    // Put normal non-cacheable 0x44 into MAIR1 AttrIdx 6 (byte 2 of MAIR1).
+    hw.mpu_mair0 = 0xFFFF_FFFF;
+    hw.mpu_mair1 = 0x0044_0000;
+    // Region 0: inverted disabled-like range (r_limit < r_base) must be skipped.
+    hw.mpu_rbar[0] = 0x2218_0000 | 0x03;
+    hw.mpu_rlar[0] = 0x2210_0000 | 1 | (6 << 1);
+    // Region 2: valid full coverage with AttrIdx 6 (MAIR1).
+    hw.mpu_rbar[2] = 0x2210_0000 | 0x03;
+    hw.mpu_rlar[2] = 0x2219_FFE0 | 1 | (6 << 1);
+    hw.mpu_rnr = 5;
+    try ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096);
+    try testing.expectEqual(@as(u32, 5), hw.mpu_rnr);
+
+    // AttrIdx 7 in MAIR1 is 0x00 (Device) -> must fail as CacheableOrUnmapped.
+    hw.mpu_rlar[2] = 0x2219_FFE0 | 1 | (7 << 1);
+    try testing.expectError(error.CacheableOrUnmapped, ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096));
+    try testing.expectEqual(@as(u32, 5), hw.mpu_rnr);
+
+    // AP = 0b11 (RO all) -> ReadOnly.
+    hw.mpu_rbar[2] = 0x2210_0000 | (3 << 1);
+    hw.mpu_rlar[2] = 0x2219_FFE0 | 1 | (6 << 1);
+    try testing.expectError(error.ReadOnly, ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096));
+    try testing.expectEqual(@as(u32, 5), hw.mpu_rnr);
+
+    // Partial overlap (region starts inside window) -> CacheableOrUnmapped.
+    hw.mpu_rbar[2] = 0x2210_0800 | 0x03;
+    hw.mpu_rlar[2] = 0x2219_FFE0 | 1 | (6 << 1);
+    try testing.expectError(error.CacheableOrUnmapped, ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096));
+    try testing.expectEqual(@as(u32, 5), hw.mpu_rnr);
+}
+
+test "carvePair rejects buffers too small for two 32-byte-aligned rings" {
+    var tiny: [2 * (Layout.header_bytes + Layout.min_capacity) - 1]u8 align(4) = undefined;
+    try testing.expectError(error.RingTooSmall, ipc.carvePair(&tiny));
+
+    // Exactly 2 * min_ring (196 bytes) aligns raw_mid=98 down to 96 < 98 -> RingTooSmall.
+    var unaligned_half: [2 * (Layout.header_bytes + Layout.min_capacity)]u8 align(4) = undefined;
+    try testing.expectError(error.RingTooSmall, ipc.carvePair(&unaligned_half));
+}
+
+test "Channel.resetAfterReformat binds safely before explicit bind and checks zeroed indices" {
+    var hw: FakeHardware = .{};
+    var out_mem: [Layout.header_bytes + 64]u8 align(4) = undefined;
+    var in_mem: [Layout.header_bytes + 64]u8 align(4) = undefined;
+    const sig = ipc.IpcSignal.init(.cpu0, .pair0, hw.bus());
+    var ch = try ipc.Channel.init(&out_mem, &in_mem, sig);
+
+    try testing.expectError(error.PeerNotHeld, ch.formatRings(false));
+    try ch.formatRings(true);
+    // Calling resetAfterReformat before explicit bind() must still bind and succeed.
+    try ch.resetAfterReformat();
+    try testing.expect(ch.bound);
+
+    // Non-zero head/tail must be refused as HeadersNotRewritten.
+    ch.out_ring.publishHead(1);
+    try testing.expectError(error.HeadersNotRewritten, ch.resetAfterReformat());
 }

@@ -294,3 +294,46 @@ test "exact capacity minus one fills ring cleanly and one extra byte returns Lin
     try testing.expectEqualSlices(u8, &full_payload, got[0..try wire.receive(&got)]);
     try testing.expectEqual(@as(usize, 0), wire.poll());
 }
+
+test "direct Ring helpers guard out-of-range indices and u32 advance overflow" {
+    var mem: [Layout.header_bytes + 8]u8 align(4) = undefined;
+    const r = try rpc.Ring.init(&mem);
+    r.writeHeader();
+
+    // Out-of-range indices never underflow used()/free().
+    try testing.expectEqual(@as(u32, 0), r.used(.{ .head = 8, .tail = 0 }));
+    try testing.expectEqual(@as(u32, 0), r.used(.{ .head = 0, .tail = 99 }));
+    try testing.expectEqual(@as(u32, 7), r.free(.{ .head = 99, .tail = 99 }));
+
+    // u32::MAX advance wraps cleanly modulo capacity without u32 overflow.
+    try testing.expectEqual(@as(u32, 6), r.advance(std.math.maxInt(u32), std.math.maxInt(u32)));
+
+    // Out-of-range write/copy indices wrap modulo capacity and clamp oversized slices.
+    const big = "0123456789ABCDEF";
+    r.write(99, big);
+    var out: [16]u8 = @splat(0xEE);
+    r.copy(99, &out);
+    try testing.expectEqualSlices(u8, big[0..8], out[0..8]);
+    try testing.expectEqual(@as(u8, 0xEE), out[8]);
+}
+
+test "minimal 2-byte Ring capacity transfers multi-wrap stream one byte at a time" {
+    var too_small: [Layout.header_bytes + 1]u8 align(4) = undefined;
+    try testing.expectError(error.RingTooSmall, rpc.Ring.init(&too_small));
+
+    var min_mem: [Layout.header_bytes + Layout.min_capacity]u8 align(4) = undefined;
+    const r = try rpc.Ring.init(&min_mem);
+    r.writeHeader();
+    var sig: MockSignal = .{};
+    var rt = rpc.RingTransport.init(r, r, sig.signal());
+    const wire = rt.transport();
+
+    const msg = "wrap-test";
+    for (msg) |ch| {
+        try wire.send(&.{ch});
+        try testing.expectError(error.LinkFull, wire.send(&.{ch}));
+        var got: [1]u8 = undefined;
+        try testing.expectEqual(@as(usize, 1), try wire.receive(&got));
+        try testing.expectEqual(ch, got[0]);
+    }
+}

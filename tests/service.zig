@@ -93,7 +93,7 @@ pub const Rig = struct {
     pub fn open(self: *Rig) !void {
         try self.client.greet(&self.tx);
         try std.testing.expectEqual(rpc.Step.greeted, try self.server.poll(&self.tx));
-        const ready = (try self.client.poll(&self.tx)).?.ready;
+        const ready = ((try self.client.poll(&self.tx)) orelse return error.TestUnexpectedResult).ready;
         try std.testing.expectEqual(caps.server, ready);
     }
 

@@ -55,16 +55,21 @@ const Pipe = struct {
     head: usize = 0,
     len: usize = 0,
 
+    fn indexAt(self: *const Pipe, offset: usize) usize {
+        const rem = self.buf.len - self.head;
+        return if (offset >= rem) offset - rem else self.head + offset;
+    }
+
     fn write(self: *Pipe, bytes: []const u8) Transport.Error!void {
         if (bytes.len > self.buf.len - self.len) return error.LinkFull;
-        for (bytes, self.len..) |byte, i| self.buf[(self.head + i) % self.buf.len] = byte;
+        for (bytes, self.len..) |byte, i| self.buf[self.indexAt(i)] = byte;
         self.len += bytes.len;
     }
 
     fn read(self: *Pipe, into: []u8) usize {
         const count = @min(into.len, self.len);
-        for (into[0..count], 0..) |*byte, i| byte.* = self.buf[(self.head + i) % self.buf.len];
-        if (count != 0) self.head = (self.head + count) % self.buf.len;
+        for (into[0..count], 0..) |*byte, i| byte.* = self.buf[self.indexAt(i)];
+        if (count != 0) self.head = self.indexAt(count);
         self.len -= count;
         return count;
     }
@@ -131,4 +136,14 @@ test "bytes keep their order across the end of the ring" {
         }
     }
     try testing.expectEqual(next, want);
+}
+
+test "zero-capacity loopback handles empty writes and rejects non-empty writes" {
+    var empty: [0]u8 = .{};
+    var loop = Loopback.init(&empty, &empty);
+    try loop.a().send(&.{});
+    try testing.expectError(error.LinkFull, loop.a().send("x"));
+    try testing.expectEqual(@as(usize, 0), loop.b().poll());
+    var out: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try loop.b().receive(&out));
 }
