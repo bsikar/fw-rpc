@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Zig 0.17.0
+        run: |
+          curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o /tmp/zig.tar.xz
+          mkdir -p /tmp/zig-0.17.0
+          tar -xf /tmp/zig.tar.xz -C /tmp/zig-0.17.0 --strip-components=1
+          echo "/tmp/zig-0.17.0" >> "$GITHUB_PATH"
+      - name: Verify formatting
+        run: zig fmt --check build.zig src tests
+      - name: Run unit tests
+        run: zig build test --summary all
