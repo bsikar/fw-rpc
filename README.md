@@ -1,9 +1,72 @@
 # fw_rpc
 
-Freestanding zero-heap RPC core shared by firmware and host tools: frame
-header, comptime struct codec, polled request/response/event sessions, and
-transport-agnostic links (loopback, message queue, and dual-core shared-memory
-rings). Message sets and OS/wire transports live with their owners.
+Freestanding zero-heap RPC core shared by [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware),
+[bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), and
+[bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader): frame header, comptime struct codec,
+polled request/response/event sessions, and transport-agnostic links (loopback, message queue,
+and dual-core shared-memory rings). Message sets and OS/wire transports live with their owners.
+
+## How to Use
+
+Fetch and pin `v0.1.1` in `build.zig.zon` (`.fingerprint = 0x1b029be59dd8b316`, `.dependencies = .{}`):
+
+```bash
+zig fetch --save https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.1.tar.gz
+```
+
+Wire the module in `build.zig` with empty dependency options so Zig `0.17.0` deduplicates the `fw_rpc` module cleanly:
+
+```zig
+const fw_rpc = b.dependency("fw_rpc", .{}).module("fw_rpc");
+exe.root_module.addImport("fw_rpc", fw_rpc);
+```
+
+Minimal framing/codec and loopback `Client`/`Server` request-response example:
+
+```zig
+const std = @import("std");
+const rpc = @import("fw_rpc");
+
+const Add = struct { a: u32, b: u32 };
+const Sum = struct { sum: u32 };
+const Ctx = struct { calls: u32 = 0 };
+
+fn handleAdd(ctx: *Ctx, args: Add) rpc.Outcome(Sum) {
+    ctx.calls += 1;
+    return .{ .ok = .{ .sum = args.a +% args.b } };
+}
+
+const routes = .{.{ @as(u16, 1), handleAdd }};
+
+pub fn main() !void {
+    // 1. Direct frame encode / decode
+    var wire: [64]u8 = undefined;
+    const raw = try rpc.frame.encode(Add, 1, .{ .a = 20, .b = 22 }, &wire);
+    const decoded_frame = try rpc.frame.split(raw, 64);
+    const decoded_args = try rpc.codec.decode(Add, decoded_frame.payload);
+
+    // 2. Polled Client / Server handshake + RPC call over Loopback
+    var wires: [2][256]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var client_rx: [128]u8 = undefined;
+    var server_rx: [128]u8 = undefined;
+    var tx: [128]u8 = undefined;
+    var ctx: Ctx = .{};
+
+    var client = rpc.Client(4, 64).init(loop.a(), &client_rx, 0x1);
+    var server = rpc.Server(Ctx, 64, routes).init(loop.b(), &server_rx, &ctx, 0x2);
+
+    try client.greet(&tx);
+    _ = try server.poll(&tx);
+    _ = try client.poll(&tx);
+
+    _ = try client.call(Add, 1, decoded_args, 7, &tx);
+    _ = try server.poll(&tx);
+    const ev = (try client.poll(&tx)) orelse return error.MissingReply;
+    const reply = try rpc.codec.decode(Sum, ev.response.result.ok);
+    std.debug.assert(reply.sum == 42 and ctx.calls == 1);
+}
+```
 
 ## Frame & Comptime Payload Codec
 
@@ -32,55 +95,39 @@ Pinned refusal codes (`rpc.Code`): `1=unknown_method`, `2=bad_args`,
 start at `0x0100`). Clients greet first; mismatched peers emit `fault` and
 return `VersionMismatch`/`BadMagic` on both ends.
 
-## Session API
+## Session API & Transports
 
 Polled, non-blocking, zero-callback: `rpc.Client(max_inflight, max_body)`
 tracks pending requests in a fixed waiter table (`TableFull`, `UnknownId`),
 and `rpc.Server(Context, max_body, handlers)` dispatches comptime handler
-tables and emits ordered `event` frames.
-
-## Transports
-
-A transport injects a 3-function vtable (`send`, `receive`, `poll`):
+tables and emits ordered `event` frames over any 3-function `rpc.Transport`
+vtable (`send`, `receive`, `poll`):
 
 - **`rpc.Loopback`:** Dual caller-owned byte rings for host tests.
-- **`rpc.QueueTransport`:** Byte stream over fixed-size messages (`used: u16`
-  LE + bytes, zero-padded) via an OS-agnostic `rpc.Queue` vtable (`send`,
-  `receive`, `waiting`, `free`). All-or-nothing writes; `BadMessage`/`LinkDown`
-  stick until `reset()`.
+- **`rpc.QueueTransport`:** Byte stream over fixed-size messages via an
+  OS-agnostic `rpc.Queue` vtable (`send`, `receive`, `waiting`, `free`).
 - **`rpc.RingTransport`:** Dual-core shared-memory SPSC rings with cache-line
-  separated header (`magic=0x42384152` `"RA8B"` @0, `version=1` @4,
-  `capacity` @8, `head` @32, `tail` @64, `data` @96) and an injected
-  `rpc.Signal` vtable (`barrier`, `notify`). Ordering: write copies data ->
-  `barrier` -> publishes `head` -> `notify`; read reads `head` -> `barrier` ->
-  copies data -> `barrier` -> publishes `tail`. Header validated on every use;
-  `BadMessage` sticks until reset.
-
-## Link Reset Protocol
+  separated header (`magic=0x42384152` `"RA8B"`, `version=1`) and an injected
+  `rpc.Signal` vtable (`barrier`, `notify`).
 
 Sticky transport failures or session `Oversize` require stopping both sides,
 flushing queues (`QueueTransport.reset()`) or rewriting both ring headers on
 the formatting core before calling `RingTransport.reset()`, re-initializing
 `Client`/`Server`, failing in-flight waiters, and re-running the handshake.
 
-
-## Usage
-
-Pin in `build.zig.zon` (`.fingerprint = 0x1b029be59dd8b316`, `.dependencies = .{}`)
-and import with empty dependency options to preserve Zig `0.17.0` diamond module identity:
-
-```zig
-const fw_rpc = b.dependency("fw_rpc", .{}).module("fw_rpc");
-```
-
 ## Tests
 
 Host tests cover codec/frame/envelope refusals, hand-authored hex golden
-fixtures (`tests/fixtures/`), loopback/queue/ring sessions, and seeded +
-`--fuzz` decoder/transport property suites.
-
-Run locally (Linux and Windows):
+fixtures (`tests/fixtures/`), loopback/queue/ring sessions, IPC channel/mailbox
+semantics, and seeded + `--fuzz` decoder/transport property suites:
 
 ```bash
 zig build test --summary all
 ```
+
+## Ecosystem
+
+Part of the RA8 Zig stack alongside [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model),
+[bsikar/zig-mcp](https://github.com/bsikar/zig-mcp), [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware),
+[bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), and
+[bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader).

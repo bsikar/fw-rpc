@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Brighton Sikarskie
 .{
     .name = .fw_rpc,
-    .version = "0.1.0",
+    .version = "0.1.1",
     .fingerprint = 0x1b029be59dd8b316,
     .minimum_zig_version = "0.17.0",
     .dependencies = .{},
