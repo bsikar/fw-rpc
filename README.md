@@ -8,7 +8,7 @@ and dual-core shared-memory rings). Message sets and OS/wire transports live wit
 
 ## How to Use
 
-Fetch and pin `v0.1.1` in `build.zig.zon` (`.fingerprint = 0x1b029be59dd8b316`, `.dependencies = .{}`):
+Fetch and pin `v0.1.1` in `build.zig.zon`:
 
 ```bash
 zig fetch --save https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.1.tar.gz
