@@ -36,8 +36,9 @@ pub fn Pending(comptime capacity: usize) type {
         /// Release `id` and return its waiter, or `UnknownId`.
         pub fn take(self: *Self, id: u32) error{UnknownId}!usize {
             const slot = self.find(id) orelse return error.UnknownId;
-            defer slot.* = null;
-            return slot.*.?.waiter;
+            const held = slot.* orelse return error.UnknownId;
+            slot.* = null;
+            return held.waiter;
         }
 
         /// Release `id` if present without failing when already cleared.
@@ -117,4 +118,12 @@ test "when the counter wraps it steps over ids still in flight" {
     const fresh = try table.add(3);
     try testing.expectEqual(@as(u32, 1), fresh);
     try testing.expectEqual(@as(usize, 3), try table.take(fresh));
+}
+
+test "zero-capacity pending table refuses additions and reports empty" {
+    var table: Pending(0) = .{};
+    try testing.expectEqual(@as(usize, 0), table.count());
+    try testing.expectError(error.TableFull, table.add(1));
+    try testing.expectError(error.UnknownId, table.take(1));
+    try testing.expect(!table.remove(1));
 }

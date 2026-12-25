@@ -88,8 +88,9 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
             const got = try self.inbox.next(self.wire) orelse return null;
             switch (got.kind) {
                 Kind.hello => {
-                    self.peer_caps = try link.admit(self.wire, got.payload, tx);
-                    return .{ .ready = self.peer_caps.? };
+                    const caps = try link.admit(self.wire, got.payload, tx);
+                    self.peer_caps = caps;
+                    return .{ .ready = caps };
                 },
                 Kind.response => {
                     if (self.peer_caps == null) return error.NotReady;

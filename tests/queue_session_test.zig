@@ -78,7 +78,7 @@ fn Rig(comptime message_bytes: usize, comptime depth: usize) type {
         fn open(self: *Self) !void {
             try self.client.greet(&self.tx);
             try testing.expectEqual(rpc.Step.greeted, try self.server.poll(&self.tx));
-            try testing.expectEqual(service.caps.server, (try self.client.poll(&self.tx)).?.ready);
+            try testing.expectEqual(service.caps.server, ((try self.client.poll(&self.tx)) orelse return error.TestUnexpectedResult).ready);
         }
 
         /// The reset the README describes: both ends stop, both transports
@@ -96,7 +96,7 @@ fn Rig(comptime message_bytes: usize, comptime depth: usize) type {
 
         /// Poll the client for a response and return the sum it carries.
         fn sum(self: *Self) !u32 {
-            const response = (try self.client.poll(&self.tx)).?.response;
+            const response = ((try self.client.poll(&self.tx)) orelse return error.TestUnexpectedResult).response;
             return (try rpc.codec.decode(service.Sum, response.result.ok)).sum;
         }
     };
@@ -108,7 +108,7 @@ test "a frame longer than a message crosses in several and arrives whole" {
     try rig.client.greet(&rig.tx);
     try testing.expectEqual(@as(usize, 3), rig.queues[0].count);
     try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
-    try testing.expectEqual(service.caps.server, (try rig.client.poll(&rig.tx)).?.ready);
+    try testing.expectEqual(service.caps.server, ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).ready);
 
     _ = try rig.add(40, 2, 0);
     try testing.expectEqual(@as(usize, 4), rig.queues[0].count);
@@ -205,11 +205,11 @@ test "responses and events keep their order across the queue" {
     _ = try rig.server.poll(&rig.tx);
     try rig.server.emit(service.Text, 9, .{ .text = "after" }, &rig.tx);
 
-    const before = (try rig.client.poll(&rig.tx)).?.event;
+    const before = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
     const first = try rpc.codec.decode(service.Text, before.payload);
     try testing.expectEqualSlices(u8, "before", first.text);
     try testing.expectEqual(@as(u32, 5), try rig.sum());
-    const after = (try rig.client.poll(&rig.tx)).?.event;
+    const after = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
     const last = try rpc.codec.decode(service.Text, after.payload);
     try testing.expectEqualSlices(u8, "after", last.text);
     try testing.expectEqual(null, try rig.client.poll(&rig.tx));

@@ -96,7 +96,7 @@ fn unpacks(message_bytes: usize, raw: []const u8, chunk: usize) !bool {
     try testing.expectEqualSlices(u8, want[0..want_len], got[0..count]);
     try testing.expectEqual(bad, stopped != null);
     if (bad) {
-        try testing.expectEqual(error.BadMessage, stopped.?);
+        try testing.expectEqual(@as(?rpc.Transport.Error, error.BadMessage), stopped);
         try testing.expectError(error.BadMessage, wire.receive(&got));
         try testing.expectError(error.BadMessage, wire.send("x"));
         try testing.expect(wire.poll() != 0);

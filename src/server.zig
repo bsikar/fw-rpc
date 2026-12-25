@@ -90,8 +90,10 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
 
         fn run(self: *Self, comptime handler: anytype, request: Env.Request, tx: []u8) Error!void {
             const signature = @typeInfo(@TypeOf(handler)).@"fn";
-            const Args = signature.param_types[1].?;
-            const Reply = @FieldType(signature.return_type.?, "ok");
+            if (signature.param_types.len != 2) @compileError("handler must take (*Context, Args)");
+            const Args = signature.param_types[1] orelse @compileError("handler Args type must be concrete");
+            const Ret = signature.return_type orelse @compileError("handler return type must be concrete");
+            const Reply = @FieldType(Ret, "ok");
 
             const args = codec.decode(Args, request.args) catch
                 return self.respond(request.id, .{ .err = .bad_args }, tx);

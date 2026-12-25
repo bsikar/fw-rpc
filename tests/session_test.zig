@@ -27,7 +27,7 @@ const version_two: rpc.Hello = .{ .version = rpc.Protocol.version + 1, .caps = 0
 /// The next frame the server put on the wire, read as the client would.
 fn fromServer(rig: *Rig, buf: []u8) !rpc.frame.Frame {
     var inbox: rpc.link.Inbox = .{ .buf = buf };
-    return (try inbox.next(rig.loop.a())).?;
+    return (try inbox.next(rig.loop.a())) orelse return error.TestUnexpectedResult;
 }
 
 test "the handshake gives each side the other's capabilities" {
@@ -35,8 +35,8 @@ test "the handshake gives each side the other's capabilities" {
     rig.init();
     try testing.expectEqual(null, rig.client.peer_caps);
     try rig.open();
-    try testing.expectEqual(service.caps.server, rig.client.peer_caps.?);
-    try testing.expectEqual(service.caps.client, rig.server.peer_caps.?);
+    try testing.expectEqual(service.caps.server, rig.client.peer_caps orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(service.caps.client, rig.server.peer_caps orelse return error.TestUnexpectedResult);
 }
 
 test "a call before the handshake is refused on both sides" {
@@ -66,7 +66,7 @@ test "a call reaches its handler and the reply comes back to its waiter" {
     const id = try rig.client.call(service.Add, Method.add, args, 77, &rig.tx);
     try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
 
-    const response = (try rig.client.poll(&rig.tx)).?.response;
+    const response = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(id, response.id);
     try testing.expectEqual(@as(usize, 77), response.waiter);
     const sum = try rpc.codec.decode(service.Sum, response.result.ok);
@@ -81,7 +81,7 @@ test "a slice goes out and comes back whole" {
     try rig.open();
     _ = try rig.client.call(service.Text, Method.echo, .{ .text = "ra8 rpc!" }, 0, &rig.tx);
     _ = try rig.server.poll(&rig.tx);
-    const response = (try rig.client.poll(&rig.tx)).?.response;
+    const response = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     const text = try rpc.codec.decode(service.Text, response.result.ok);
     try testing.expectEqualSlices(u8, "ra8 rpc!", text.text);
 }
@@ -97,12 +97,12 @@ test "responses in the other order still find their own waiters" {
     try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = second, .result = .{ .ok = "b" } });
     try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = first, .result = .{ .ok = "a" } });
 
-    const early = (try rig.client.poll(&rig.tx)).?.response;
+    const early = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(@as(usize, 200), early.waiter);
     try testing.expectEqualSlices(u8, "b", early.result.ok);
     try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
 
-    const late = (try rig.client.poll(&rig.tx)).?.response;
+    const late = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(@as(usize, 100), late.waiter);
     try testing.expectEqualSlices(u8, "a", late.result.ok);
 }
@@ -117,14 +117,14 @@ test "events arrive between responses, in the order they were sent" {
     _ = try rig.server.poll(&rig.tx);
     try rig.server.emit(service.Text, 9, .{ .text = "after" }, &rig.tx);
 
-    const before = (try rig.client.poll(&rig.tx)).?.event;
+    const before = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
     try testing.expectEqual(@as(u16, 9), before.topic);
     const text = try rpc.codec.decode(service.Text, before.payload);
     try testing.expectEqualSlices(u8, "before", text.text);
 
-    try testing.expectEqual(@as(usize, 5), (try rig.client.poll(&rig.tx)).?.response.waiter);
+    try testing.expectEqual(@as(usize, 5), ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response.waiter);
 
-    const after = (try rig.client.poll(&rig.tx)).?.event;
+    const after = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
     const last = try rpc.codec.decode(service.Text, after.payload);
     try testing.expectEqualSlices(u8, "after", last.text);
     try testing.expectEqual(@as(usize, 0), rig.client.pending.count());
@@ -177,7 +177,7 @@ test "a response to an id nobody is waiting on is an error, not ignored" {
     try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
 
     _ = try rig.server.poll(&rig.tx);
-    try testing.expectEqual(id, (try rig.client.poll(&rig.tx)).?.response.id);
+    try testing.expectEqual(id, ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response.id);
     try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = id, .result = .{ .ok = "" } });
     try testing.expectError(error.UnknownId, rig.client.poll(&rig.tx));
 }
@@ -188,13 +188,13 @@ test "an unknown method gets an error response and the server carries on" {
     try rig.open();
     _ = try rig.client.call(messages.Empty, Method.missing, .{}, 1, &rig.tx);
     try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
-    const missing = (try rig.client.poll(&rig.tx)).?.response;
+    const missing = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(rpc.Code.unknown_method, missing.result.err);
     try testing.expectEqual(@as(u32, 0), rig.board.calls);
 
     _ = try rig.client.call(service.Add, Method.add, .{ .a = 1, .b = 2 }, 2, &rig.tx);
     _ = try rig.server.poll(&rig.tx);
-    try testing.expectEqual(@as(usize, 2), (try rig.client.poll(&rig.tx)).?.response.waiter);
+    try testing.expectEqual(@as(usize, 2), ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response.waiter);
 }
 
 test "arguments that do not decode never reach the handler" {
@@ -203,7 +203,7 @@ test "arguments that do not decode never reach the handler" {
     try rig.open();
     _ = try rig.client.callBytes(Method.add, "\x01\x02\x03", 0, &rig.tx);
     _ = try rig.server.poll(&rig.tx);
-    const response = (try rig.client.poll(&rig.tx)).?.response;
+    const response = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(rpc.Code.bad_args, response.result.err);
     try testing.expectEqual(@as(u32, 0), rig.board.calls);
 }
@@ -214,12 +214,12 @@ test "a handler's own refusal and a handler's broken reply both come back as cod
     try rig.open();
     _ = try rig.client.call(messages.Empty, Method.refuse, .{}, 0, &rig.tx);
     _ = try rig.server.poll(&rig.tx);
-    const refused = (try rig.client.poll(&rig.tx)).?.response;
+    const refused = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(service.busy, refused.result.err);
 
     _ = try rig.client.call(messages.Empty, Method.overrun, .{}, 0, &rig.tx);
     _ = try rig.server.poll(&rig.tx);
-    const broken = (try rig.client.poll(&rig.tx)).?.response;
+    const broken = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(rpc.Code.failed, broken.result.err);
 }
 
@@ -333,7 +333,7 @@ test "server does not mark peer_caps ready when sending its hello reply fails" {
     // A subsequent valid handshake with a full tx buffer succeeds cleanly.
     try rig.toServer(rpc.Hello, rpc.Kind.hello, .{ .caps = service.caps.client });
     try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
-    try testing.expectEqual(service.caps.client, rig.server.peer_caps.?);
+    try testing.expectEqual(service.caps.client, rig.server.peer_caps orelse return error.TestUnexpectedResult);
 }
 
 test "client request id wraps across u32 max while skipping in-flight ids" {
@@ -350,14 +350,14 @@ test "client request id wraps across u32 max while skipping in-flight ids" {
 
     // Free id_a while id_b (u32 max) remains in flight; next call wraps cleanly to 0.
     try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = id_a, .result = .{ .ok = "" } });
-    try testing.expectEqual(@as(usize, 10), (try rig.client.poll(&rig.tx)).?.response.waiter);
+    try testing.expectEqual(@as(usize, 10), ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response.waiter);
 
     const id_c = try rig.client.call(service.Add, Method.add, args, 30, &rig.tx);
     try testing.expectEqual(@as(u32, 0), id_c);
 
     // Answer id_c, force next_id back to u32 max (still in flight), and verify collision skip to 0.
     try rig.toClient(Env.Response, rpc.Kind.response, .{ .id = id_c, .result = .{ .ok = "" } });
-    try testing.expectEqual(@as(usize, 30), (try rig.client.poll(&rig.tx)).?.response.waiter);
+    try testing.expectEqual(@as(usize, 30), ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response.waiter);
 
     rig.client.pending.next_id = std.math.maxInt(u32);
     const id_d = try rig.client.call(service.Add, Method.add, args, 40, &rig.tx);
@@ -380,4 +380,55 @@ test "malformed response union tag fails closed without freeing in-flight pendin
 
     try testing.expectError(error.BadTag, rig.client.poll(&rig.tx));
     try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
+}
+
+test "invalid re-handshake preserves established peer_caps and pending calls" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+    const id = try rig.client.call(service.Add, Method.add, .{ .a = 4, .b = 6 }, 88, &rig.tx);
+
+    // Server sends a corrupt Hello with bad magic -> client rejects without clobbering state.
+    try rig.toClient(rpc.Hello, rpc.Kind.hello, .{ .magic = 0xDEAD_BEEF, .caps = 0 });
+    try testing.expectError(error.BadMagic, rig.client.poll(&rig.tx));
+    try testing.expectEqual(@as(?u32, service.caps.server), rig.client.peer_caps);
+    try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
+
+    // Original call still completes normally once server answers it.
+    try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
+    const resp = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id, resp.id);
+    try testing.expectEqual(@as(usize, 88), resp.waiter);
+    try testing.expectEqual(@as(u32, 10), (try rpc.codec.decode(service.Sum, resp.result.ok)).sum);
+}
+
+test "unexpected frame kinds and oversize or pre-handshake server emits fail closed" {
+    var rig: Rig = undefined;
+    rig.init();
+
+    // Server cannot emit before handshake.
+    try testing.expectError(error.NotReady, rig.server.emit(service.Text, 1, .{ .text = "early" }, &rig.tx));
+
+    try rig.open();
+
+    // Server rejects response, event, and unknown frame kinds as Unexpected.
+    for ([_]u16{ rpc.Kind.response, rpc.Kind.event, 0, std.math.maxInt(u16) }) |bad_kind| {
+        try rig.toServer(rpc.Hello, bad_kind, .{ .caps = 0 });
+        try testing.expectError(error.Unexpected, rig.server.poll(&rig.tx));
+    }
+
+    // Client rejects request and unknown frame kinds as Unexpected.
+    for ([_]u16{ rpc.Kind.request, 0, std.math.maxInt(u16) }) |bad_kind| {
+        try rig.toClient(rpc.Hello, bad_kind, .{ .caps = 0 });
+        try testing.expectError(error.Unexpected, rig.client.poll(&rig.tx));
+    }
+
+    // Server emit whose encoded payload exceeds max_body fails with Oversize without poisoning wire.
+    const HugeMsg = struct {
+        data: []const u8,
+        pub const max_len = .{ .data = Env.Event.max_len.payload + 8 };
+    };
+    const huge: [Env.Event.max_len.payload + 1]u8 = @splat('Z');
+    try testing.expectError(error.Oversize, rig.server.emit(HugeMsg, 7, .{ .data = &huge }, &rig.tx));
+    try testing.expectEqual(@as(?service.Client.Incoming, null), try rig.client.poll(&rig.tx));
 }

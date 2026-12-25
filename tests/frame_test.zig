@@ -128,3 +128,19 @@ test "frame.encode leaves output untouched when payload exceeds field max_len" {
     try testing.expectError(error.Oversize, frame.encode(Blob, 7, .{ .addr = 1, .data = too_long }, &out));
     for (out) |byte| try testing.expectEqual(@as(u8, 0xA5), byte);
 }
+
+test "frame.split enforces max_payload == 0 and frame.encode rejects sub-header outputs untouched" {
+    var one_byte: [Header.bytes + 1]u8 = undefined;
+    (Header{ .length = 1, .kind = 4 }).write(one_byte[0..Header.bytes]);
+    one_byte[Header.bytes] = 0x42;
+    try testing.expectError(error.Oversize, frame.split(&one_byte, 0));
+
+    for (0..Header.bytes) |len| {
+        var tiny: [Header.bytes]u8 = @splat(0x5A);
+        try testing.expectError(
+            error.NoSpace,
+            frame.encode(Blob, 1, .{ .addr = 0, .data = "" }, tiny[0..len]),
+        );
+        for (tiny) |byte| try testing.expectEqual(@as(u8, 0x5A), byte);
+    }
+}

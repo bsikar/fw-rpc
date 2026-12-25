@@ -192,16 +192,16 @@ const DualRig = struct {
     fn openBoth(self: *DualRig) !void {
         try self.m85_client.greet(&self.tx);
         try testing.expectEqual(rpc.Step.greeted, try self.m33_server.poll(&self.tx));
-        try testing.expectEqual(@as(u32, 1), (try self.m85_client.poll(&self.tx)).?.ready);
+        try testing.expectEqual(@as(u32, 1), ((try self.m85_client.poll(&self.tx)) orelse return error.TestUnexpectedResult).ready);
 
         try self.m33_client.greet(&self.tx);
         try testing.expectEqual(rpc.Step.greeted, try self.m85_server.poll(&self.tx));
-        try testing.expectEqual(@as(u32, 2), (try self.m33_client.poll(&self.tx)).?.ready);
+        try testing.expectEqual(@as(u32, 2), ((try self.m33_client.poll(&self.tx)) orelse return error.TestUnexpectedResult).ready);
     }
 };
 
 fn expectReply(client: *ClientT, tx: []u8, expected_id: u32, expected_waiter: usize, expected_val: u32) !void {
-    const incoming = (try client.poll(tx)).?;
+    const incoming = (try client.poll(tx)) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(expected_id, incoming.response.id);
     try testing.expectEqual(expected_waiter, incoming.response.waiter);
     const decoded = try rpc.codec.decode(CallReply, incoming.response.result.ok);
@@ -209,7 +209,7 @@ fn expectReply(client: *ClientT, tx: []u8, expected_id: u32, expected_waiter: us
 }
 
 fn expectEvent(client: *ClientT, tx: []u8, topic: u16, seq: u32, tag: u8) !void {
-    const incoming = (try client.poll(tx)).?;
+    const incoming = (try client.poll(tx)) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(topic, incoming.event.topic);
     const decoded = try rpc.codec.decode(EventMsg, incoming.event.payload);
     try testing.expectEqual(seq, decoded.seq);

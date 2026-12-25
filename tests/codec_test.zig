@@ -164,3 +164,52 @@ test "trailing garbage after a complete value is rejected with Trailing" {
     out[encoded.len] = 0x00;
     try testing.expectError(error.Trailing, codec.decode(Blob, out[0 .. encoded.len + 1]));
 }
+
+test "signed integer extremes and nested tagged unions round-trip canonically" {
+    const Signed = struct { a: i8, b: i16, c: i32, d: i64 };
+    const InnerTag = enum(u8) { empty = 0, bytes = 1 };
+    const Inner = union(InnerTag) {
+        empty: void,
+        bytes: []const u8,
+        pub const max_len = .{ .bytes = 8 };
+    };
+    const OuterTag = enum(u16) { none = 0, nested = 2 };
+    const Outer = union(OuterTag) { none: void, nested: Inner };
+    const Envelope = struct { outer: Outer };
+
+    const extreme: Signed = .{
+        .a = std.math.minInt(i8),
+        .b = std.math.maxInt(i16),
+        .c = std.math.minInt(i32),
+        .d = std.math.minInt(i64),
+    };
+    var buf: [codec.maxSize(Signed)]u8 = undefined;
+    const wire = try codec.encode(Signed, extreme, &buf);
+    try testing.expectEqualDeep(extreme, try codec.decode(Signed, wire));
+
+    var ubuf: [codec.maxSize(Envelope)]u8 = undefined;
+    const msg: Envelope = .{ .outer = .{ .nested = .{ .bytes = "ok!" } } };
+    const uwire = try codec.encode(Envelope, msg, &ubuf);
+    try testing.expectEqualDeep(msg, try codec.decode(Envelope, uwire));
+
+    // Corrupt inner union tag -> BadTag.
+    var bad: [codec.maxSize(Envelope)]u8 = undefined;
+    @memcpy(bad[0..uwire.len], uwire);
+    bad[2] = 0x7F;
+    try testing.expectError(error.BadTag, codec.decode(Envelope, bad[0..uwire.len]));
+}
+
+test "zero max_len slice accepts empty slice and rejects non-empty on encode and decode" {
+    const ZeroSlice = struct {
+        data: []const u8,
+        pub const max_len = .{ .data = 0 };
+    };
+    var buf: [codec.maxSize(ZeroSlice)]u8 = undefined;
+    const wire = try codec.encode(ZeroSlice, .{ .data = "" }, &buf);
+    const decoded = try codec.decode(ZeroSlice, wire);
+    try testing.expectEqual(@as(usize, 0), decoded.data.len);
+    try testing.expectError(error.Oversize, codec.encode(ZeroSlice, .{ .data = "a" }, &buf));
+
+    const over = prefix(1) ++ [_]u8{'a'};
+    try testing.expectError(error.Oversize, codec.decode(ZeroSlice, &over));
+}

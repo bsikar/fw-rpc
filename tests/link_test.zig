@@ -43,7 +43,7 @@ test "a frame arriving a byte at a time is held until it is whole" {
     }
     try loop.a().send(bytes[bytes.len - 1 ..]);
 
-    const got = (try inbox.next(loop.b())).?;
+    const got = (try inbox.next(loop.b())) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u16, 9), got.kind);
     try testing.expectEqualDeep(value, try rpc.codec.decode(Blob, got.payload));
     try testing.expectEqual(null, try inbox.next(loop.b()));
@@ -61,7 +61,7 @@ test "frames that arrive together come out one at a time, in order" {
         try rpc.link.post(loop.a(), Blob, @intCast(kind), value, &out);
     }
     for (1..4) |kind| {
-        const got = (try inbox.next(loop.b())).?;
+        const got = (try inbox.next(loop.b())) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u16, @intCast(kind)), got.kind);
         try testing.expectEqual(kind, (try rpc.codec.decode(Blob, got.payload)).data.len);
     }
@@ -131,7 +131,7 @@ test "Inbox accepts an exact-capacity frame and advances cleanly to the next" {
     var rx: [max_frame]u8 = undefined;
     var inbox: rpc.link.Inbox = .{ .buf = rx[0..frame_bytes.len] };
     for (0..2) |_| {
-        const got = (try inbox.next(loop.b())).?;
+        const got = (try inbox.next(loop.b())) orelse return error.TestUnexpectedResult;
         try testing.expectEqual(@as(u16, 3), got.kind);
         try testing.expectEqualDeep(exact_val, try rpc.codec.decode(Blob, got.payload));
     }
@@ -155,4 +155,35 @@ test "link.refusal maps protocol fault codes and rejects malformed fault payload
     var extra: [rpc.codec.maxSize(rpc.Fault) + 1]u8 = @splat(0);
     _ = try rpc.codec.encode(rpc.Fault, .{ .code = .failed }, extra[0..rpc.codec.maxSize(rpc.Fault)]);
     try testing.expectEqual(error.Trailing, rpc.link.refusal(&extra));
+}
+
+test "inbox rejects corrupted cursor invariants with BadMessage instead of panicking" {
+    var wires: [2][64]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var rx: [32]u8 = @splat(0);
+
+    var bad_used: rpc.link.Inbox = .{ .buf = &rx, .have = 4, .used = 8 };
+    try testing.expectError(error.BadMessage, bad_used.next(loop.b()));
+
+    var bad_have: rpc.link.Inbox = .{ .buf = &rx, .have = rx.len + 1, .used = 0 };
+    try testing.expectError(error.BadMessage, bad_have.next(loop.b()));
+}
+
+test "sticky oversize header in inbox does not drain subsequent transport bytes" {
+    var wires: [2][64]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var rx: [rpc.frame.Header.bytes + 4]u8 = undefined;
+    var inbox: rpc.link.Inbox = .{ .buf = &rx };
+
+    // Send an oversize header claiming 100 payload bytes, followed by 8 trailing bytes.
+    var header_bytes: [rpc.frame.Header.bytes]u8 = undefined;
+    (rpc.frame.Header{ .length = 100, .kind = 1 }).write(&header_bytes);
+    try loop.a().send(&header_bytes);
+    try testing.expectError(error.Oversize, inbox.next(loop.b()));
+
+    try loop.a().send("12345678");
+    const queued_before = loop.b().poll();
+    try testing.expectEqual(@as(usize, 8), queued_before);
+    try testing.expectError(error.Oversize, inbox.next(loop.b()));
+    try testing.expectEqual(queued_before, loop.b().poll());
 }

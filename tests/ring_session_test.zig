@@ -57,17 +57,19 @@ fn Rig(comptime capacity: usize) type {
             return @alignCast(self.shared[offset..][0 .. Layout.header_bytes + capacity]);
         }
 
-        fn ring(self: *Self, which: usize) rpc.Ring {
-            return rpc.Ring.init(self.mem(which)) catch unreachable;
+        fn ring(self: *Self, which: usize) rpc.Ring.InitError!rpc.Ring {
+            return rpc.Ring.init(self.mem(which));
         }
 
-        fn init(self: *Self) void {
+        fn init(self: *Self) rpc.Ring.InitError!void {
             self.* = .{};
-            self.ring(up).writeHeader();
-            self.ring(down).writeHeader();
+            const up_ring = try self.ring(up);
+            const down_ring = try self.ring(down);
+            up_ring.writeHeader();
+            down_ring.writeHeader();
             const Link = rpc.RingTransport;
-            self.links[0] = Link.init(self.ring(up), self.ring(down), self.signals[0].signal());
-            self.links[1] = Link.init(self.ring(down), self.ring(up), self.signals[1].signal());
+            self.links[0] = Link.init(up_ring, down_ring, self.signals[0].signal());
+            self.links[1] = Link.init(down_ring, up_ring, self.signals[1].signal());
             self.start();
         }
 
@@ -87,15 +89,16 @@ fn Rig(comptime capacity: usize) type {
         fn open(self: *Self) !void {
             try self.client.greet(&self.tx);
             try testing.expectEqual(rpc.Step.greeted, try self.server.poll(&self.tx));
-            try testing.expectEqual(service.caps.server, (try self.client.poll(&self.tx)).?.ready);
+            const incoming = (try self.client.poll(&self.tx)) orelse return error.TestUnexpectedResult;
+            try testing.expectEqual(service.caps.server, incoming.ready);
         }
 
         /// The reset the README describes: with both cores stopped, one
         /// formats both rings, each clears its transport, and both sessions
         /// start again from the handshake.
         fn reset(self: *Self) !void {
-            self.ring(up).writeHeader();
-            self.ring(down).writeHeader();
+            (try self.ring(up)).writeHeader();
+            (try self.ring(down)).writeHeader();
             for (&self.links) |*link| link.reset();
             self.start();
             try self.open();
@@ -116,7 +119,8 @@ fn Rig(comptime capacity: usize) type {
 
         /// Poll the client for a response and return the sum it carries.
         fn sum(self: *Self) !u32 {
-            const response = (try self.client.poll(&self.tx)).?.response;
+            const incoming = (try self.client.poll(&self.tx)) orelse return error.TestUnexpectedResult;
+            const response = incoming.response;
             return (try rpc.codec.decode(service.Sum, response.result.ok)).sum;
         }
 
@@ -131,7 +135,7 @@ fn Rig(comptime capacity: usize) type {
 
 test "a call crosses one ring and its answer comes back on the other" {
     var rig: Rig(64) = .{};
-    rig.init();
+    try rig.init();
     try rig.open();
     try testing.expectEqual(@as(u32, 42), try rig.roundTrip(40, 2));
 
@@ -147,7 +151,7 @@ test "a call crosses one ring and its answer comes back on the other" {
 
 test "calls keep working as both rings wrap round again and again" {
     var rig: Rig(40) = .{};
-    rig.init();
+    try rig.init();
     try rig.open();
 
     var wraps = [_]usize{ 0, 0 };
@@ -167,7 +171,7 @@ test "calls keep working as both rings wrap round again and again" {
 
 test "a frame that exactly fills the ring goes through" {
     var rig: Rig(add_frame + 1) = .{};
-    rig.init();
+    try rig.init();
     try rig.open();
     _ = try rig.add(7, 8, 0);
     // Every byte the ring can hold is in use, and it took the frame whole.
@@ -180,7 +184,7 @@ test "a frame that exactly fills the ring goes through" {
 
 test "a frame one byte too long for the ring is refused" {
     var rig: Rig(add_frame) = .{};
-    rig.init();
+    try rig.init();
     try rig.open();
     try testing.expectError(error.LinkFull, rig.add(7, 8, 0));
     try testing.expectEqual(@as(usize, 0), rig.client.pending.count());
@@ -188,7 +192,7 @@ test "a frame one byte too long for the ring is refused" {
 
 test "a full ring refuses the whole frame and is left exactly as it was" {
     var rig: Rig(40) = .{};
-    rig.init();
+    try rig.init();
     try rig.open();
     _ = try rig.add(1, 1, 1);
 
@@ -205,7 +209,7 @@ test "a full ring refuses the whole frame and is left exactly as it was" {
 
 test "responses and events keep their order across the ring" {
     var rig: Rig(96) = .{};
-    rig.init();
+    try rig.init();
     try rig.open();
     _ = try rig.add(2, 3, 5);
 
@@ -213,11 +217,11 @@ test "responses and events keep their order across the ring" {
     _ = try rig.server.poll(&rig.tx);
     try rig.server.emit(service.Text, 9, .{ .text = "after" }, &rig.tx);
 
-    const before = (try rig.client.poll(&rig.tx)).?.event;
+    const before = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
     const first = try rpc.codec.decode(service.Text, before.payload);
     try testing.expectEqualSlices(u8, "before", first.text);
     try testing.expectEqual(@as(u32, 5), try rig.sum());
-    const after = (try rig.client.poll(&rig.tx)).?.event;
+    const after = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
     const last = try rpc.codec.decode(service.Text, after.payload);
     try testing.expectEqualSlices(u8, "after", last.text);
     try testing.expectEqual(null, try rig.client.poll(&rig.tx));
@@ -226,7 +230,7 @@ test "responses and events keep their order across the ring" {
 test "a corrupted header is an error to the session, and a reset brings it back" {
     for ([_]usize{ Layout.At.magic, Layout.At.version, Layout.At.capacity }) |field| {
         var rig: Rig(64) = .{};
-        rig.init();
+        try rig.init();
         try rig.open();
         try testing.expectEqual(@as(u32, 3), try rig.roundTrip(1, 2));
 
@@ -246,7 +250,7 @@ test "an index outside the ring is an error on the side that reads it" {
     const capacity = 64;
     for ([_]u32{ capacity, std.math.maxInt(u32) }) |index| {
         var rig: Rig(capacity) = .{};
-        rig.init();
+        try rig.init();
         try rig.open();
 
         // The server's head, as the client reads it.
@@ -268,7 +272,7 @@ test "an index outside the ring is an error on the side that reads it" {
 
 test "the doorbell rings once for every frame sent and never for one refused" {
     var rig: Rig(40) = .{};
-    rig.init();
+    try rig.init();
     const client = &rig.signals[0];
     const server = &rig.signals[1];
 
@@ -321,11 +325,11 @@ test "a handler reply wider than server max_body answers with failed code instea
 
     try client.greet(&tx);
     try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
-    try testing.expectEqual(@as(u32, 1), (try client.poll(&tx)).?.ready);
+    try testing.expectEqual(@as(u32, 1), ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).ready);
 
     const id = try client.call(messages.Empty, 1, .{}, 99, &tx);
     try testing.expectEqual(rpc.Step.answered, try server.poll(&tx));
-    const resp = (try client.poll(&tx)).?.response;
+    const resp = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).response;
     try testing.expectEqual(id, resp.id);
     try testing.expectEqual(@as(usize, 99), resp.waiter);
     try testing.expectEqual(rpc.Code.failed, resp.result.err);
