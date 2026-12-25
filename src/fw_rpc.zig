@@ -38,4 +38,5 @@ pub const Step = @import("server.zig").Step;
 test {
     _ = @import("pending.zig");
     _ = @import("loopback.zig");
+    _ = @import("ipc.zig");
 }
