@@ -8,10 +8,10 @@ and dual-core shared-memory rings). Message sets and OS/wire transports live wit
 
 ## How to Use
 
-Fetch and pin `v0.1.1` in `build.zig.zon`:
+Fetch and pin `v0.1.2` in `build.zig.zon`:
 
 ```bash
-zig fetch --save https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.1.tar.gz
+zig fetch --save https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.2.tar.gz
 ```
 
 Wire the module in `build.zig` with empty dependency options so Zig `0.17.0` deduplicates the `fw_rpc` module cleanly:
