@@ -66,3 +66,34 @@ test "a response result is one byte of tag, zero for ok and one for err" {
     const err: Env.Response = .{ .id = 0, .result = .{ .err = .failed } };
     try testing.expectEqual(@as(u8, 1), (try rpc.codec.encode(Env.Response, err, &out))[4]);
 }
+
+test "direct envelope frame helpers match frame.encode byte for byte" {
+    const Msg = struct {
+        tag: u16,
+        data: []const u8,
+        pub const max_len = .{ .data = 16 };
+    };
+    const sample: Msg = .{ .tag = 0x1234, .data = "hello" };
+    var body_buf: [rpc.codec.maxSize(Msg)]u8 = undefined;
+    const body = try rpc.codec.encode(Msg, sample, &body_buf);
+
+    var want: [Env.max_frame]u8 = undefined;
+    var got: [Env.max_frame]u8 = undefined;
+
+    const req_want = try rpc.frame.encode(Env.Request, rpc.Kind.request, .{ .id = 9, .method = 7, .args = body }, &want);
+    const req_got = try Env.frameRequest(9, 7, Msg, sample, &got);
+    try testing.expectEqualSlices(u8, req_want, req_got);
+
+    const resp_want = try rpc.frame.encode(Env.Response, rpc.Kind.response, .{ .id = 9, .result = .{ .ok = body } }, &want);
+    const resp_got = try Env.frameResponseOk(9, Msg, sample, &got);
+    try testing.expectEqualSlices(u8, resp_want, resp_got);
+
+    const ev_want = try rpc.frame.encode(Env.Event, rpc.Kind.event, .{ .topic = 5, .payload = body }, &want);
+    const ev_got = try Env.frameEvent(5, Msg, sample, &got);
+    try testing.expectEqualSlices(u8, ev_want, ev_got);
+
+    var tiny: [8]u8 = undefined;
+    try testing.expectError(error.NoSpace, Env.frameRequest(1, 2, Msg, sample, &tiny));
+    try testing.expectError(error.NoSpace, Env.frameResponseOk(1, Msg, sample, &tiny));
+    try testing.expectError(error.NoSpace, Env.frameEvent(1, Msg, sample, &tiny));
+}

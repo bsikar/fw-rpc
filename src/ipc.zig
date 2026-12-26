@@ -1,13 +1,14 @@
 //! SPDX-License-Identifier: MIT
 //! Copyright (c) 2026 Brighton Sikarskie
 //!
-//! Hardware and emulator binding for `RingTransport` over RA8D2 shared SRAM
-//! (`0x2210_0000`) and the IPC FIFO peripheral (`0x4002_0000`).
+//! Hardware and emulator binding for `RingTransport` over a shared-SRAM window
+//! and an IPC FIFO doorbell peripheral, with EK-RA8D2 presets under `presets`.
 //!
 //! Design constraints enforced by this module:
-//! 1. `memoryBarrier()` wraps `dmb sy` on Arm targets inside `asm volatile`
-//!    with a memory clobber so devirtualized calls never reorder data copies
-//!    across `head` / `tail` stores.
+//! 1. `memoryBarrier()` emits a real hardware full memory barrier (`dmb sy` on
+//!    Arm/AArch64, `mfence` on x86_64, `fence iorw, iorw` on RISC-V) inside
+//!    `asm volatile` with a memory clobber so devirtualized calls never reorder
+//!    data copies across `head` / `tail` stores.
 //! 2. `verifyNonCacheableMpu()` checks the Armv8-M MPU map before trusting a
 //!    shared-SRAM ring when the M85 D-cache is enabled, ensuring the ring sits
 //!    in an enabled writable Normal Non-cacheable region (`MAIR == 0x44`).
@@ -29,15 +30,38 @@ const RingTransport = @import("ring_transport.zig").RingTransport;
 const Signal = @import("signal.zig").Signal;
 const Transport = @import("transport.zig").Transport;
 
-/// Secure peripheral base of the RA8D2 IPC block (HUM Ch 3.2).
-pub const base_addr: usize = 0x4002_0000;
-/// Non-secure alias of the RA8D2 IPC block.
-pub const ns_base_addr: usize = 0x5002_0000;
+/// Contiguous shared-SRAM window `[base, base + size)`.
+pub const Window = struct {
+    base: usize,
+    size: usize,
+};
 
-/// Base of the EK-RA8D2 CPU0 <-> CPU1 shared SRAM window (576 KiB before CPU1 SRAM).
-pub const shared_sram_base: usize = 0x2210_0000;
-/// Byte span of the shared SRAM window (`0x2210_0000..0x2219_0000`).
-pub const shared_sram_size: usize = 0x0009_0000;
+/// Board-specific IPC peripheral bases and shared-SRAM window bounds.
+pub const BoardPreset = struct {
+    ipc_base: usize,
+    ipc_ns_base: usize,
+    shared_sram: Window,
+};
+
+/// Named board presets; custom boards pass their own `Window` and `ipc_base`.
+pub const presets = struct {
+    /// EK-RA8D2 dual-core IPC peripheral and 576 KiB shared SRAM window.
+    pub const ek_ra8d2: BoardPreset = .{
+        .ipc_base = 0x4002_0000,
+        .ipc_ns_base = 0x5002_0000,
+        .shared_sram = .{ .base = 0x2210_0000, .size = 0x0009_0000 },
+    };
+};
+
+/// Default secure IPC peripheral base (`presets.ek_ra8d2.ipc_base`).
+pub const base_addr: usize = presets.ek_ra8d2.ipc_base;
+/// Default non-secure IPC peripheral base (`presets.ek_ra8d2.ipc_ns_base`).
+pub const ns_base_addr: usize = presets.ek_ra8d2.ipc_ns_base;
+
+/// Default shared SRAM window base (`presets.ek_ra8d2.shared_sram.base`).
+pub const shared_sram_base: usize = presets.ek_ra8d2.shared_sram.base;
+/// Default shared SRAM window byte span (`presets.ek_ra8d2.shared_sram.size`).
+pub const shared_sram_size: usize = presets.ek_ra8d2.shared_sram.size;
 
 /// Normal inner/outer non-cacheable Armv8-M MAIR byte (`0x44`).
 pub const normal_non_cacheable_attr: u8 = 0x44;
@@ -53,7 +77,7 @@ pub const MpuAddr = struct {
     pub const mair1: usize = 0xE000_EDC4;
 };
 
-/// IPC FIFO channel geometry (`ra8_ipc_regs.h`).
+/// IPC FIFO channel register geometry (4 channels, 4-word depth each).
 pub const ChannelGeom = struct {
     pub const first_offset: usize = 0x0C0;
     pub const stride: usize = 0x020;
@@ -83,7 +107,7 @@ pub const Bits = struct {
     pub const clr_all: u32 = irq_mask | clr_rst | clr_rclr | clr_fclr;
 };
 
-/// Local CPU core identifier matching `ra8_ipc_core_id_t`.
+/// Local CPU core identifier for dual-core IPC channel pairing.
 pub const Core = enum(u1) {
     cpu0 = 0,
     cpu1 = 1,
@@ -152,16 +176,25 @@ fn mmioWrite32(_: *anyopaque, addr: usize, value: u32) void {
     ptr.* = value;
 }
 
-/// Compiler + hardware memory barrier (`dmb sy` on Arm) that cannot be reordered
-/// across payload copies even if the `Signal` vtable call is devirtualized.
+/// Compiler + hardware full memory barrier that cannot be reordered across
+/// payload copies even if the `Signal` vtable call is devirtualized.
 pub inline fn memoryBarrier() void {
     switch (builtin.cpu.arch) {
         .thumb, .thumbeb, .arm, .armeb => asm volatile ("dmb sy" ::: .{ .memory = true }),
-        else => asm volatile ("" ::: .{ .memory = true }),
+        .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .riscv32, .riscv64 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
+        else => {
+            const Fallback = struct {
+                var sink: u32 = 0;
+            };
+            _ = @atomicRmw(u32, &Fallback.sink, .Xchg, 0, .seq_cst);
+            asm volatile ("" ::: .{ .memory = true });
+        },
     }
 }
 
-/// Outbound IPC FIFO channel for `(core, pair)` matching `ra8_ipc_channel_for_send`.
+/// Outbound IPC FIFO channel for `(core, pair)` (CPU0 -> ch2/ch3, CPU1 -> ch0/ch1).
 pub fn sendChannel(core: Core, pair: Pair) u8 {
     return switch (core) {
         .cpu0 => 2 + @as(u8, @backingInt(pair)),
@@ -169,7 +202,7 @@ pub fn sendChannel(core: Core, pair: Pair) u8 {
     };
 }
 
-/// Inbound IPC FIFO channel for `(core, pair)` matching `ra8_ipc_channel_for_recv`.
+/// Inbound IPC FIFO channel for `(core, pair)` (CPU0 <- ch0/ch1, CPU1 <- ch2/ch3).
 pub fn recvChannel(core: Core, pair: Pair) u8 {
     return switch (core) {
         .cpu0 => @as(u8, @backingInt(pair)),
@@ -182,21 +215,30 @@ pub fn channelRegAddr(ipc_base: usize, channel: u8, reg_offset: usize) usize {
     return ipc_base + ChannelGeom.first_offset + (@as(usize, channel) * ChannelGeom.stride) + reg_offset;
 }
 
-/// Check that `[addr, addr + len)` is 4-byte aligned and fits inside the
-/// EK-RA8D2 shared SRAM window below CPU1's private SRAM bank.
-pub fn validateSharedWindow(addr: usize, len: usize) MpuError!void {
+/// Check that `[addr, addr + len)` is 4-byte aligned and fits inside `window`.
+pub fn validateSharedWindowIn(window: Window, addr: usize, len: usize) MpuError!void {
     if ((addr & 3) != 0) return error.UnalignedAddress;
     if (len < Layout.header_bytes + Layout.min_capacity) return error.WindowTooSmall;
     const end = std.math.add(usize, addr, len) catch return error.OutsideSharedSram;
-    const win_end = shared_sram_base + shared_sram_size;
-    if (addr < shared_sram_base or end > win_end) return error.OutsideSharedSram;
+    const win_end = std.math.add(usize, window.base, window.size) catch return error.OutsideSharedSram;
+    if (addr < window.base or end > win_end) return error.OutsideSharedSram;
 }
 
-/// Cast a validated shared-SRAM address range into an aligned byte slice.
-pub fn sharedSlice(addr: usize, len: usize) MpuError![]align(4) u8 {
-    try validateSharedWindow(addr, len);
+/// Check that `[addr, addr + len)` fits inside the default EK-RA8D2 shared SRAM window.
+pub fn validateSharedWindow(addr: usize, len: usize) MpuError!void {
+    return validateSharedWindowIn(presets.ek_ra8d2.shared_sram, addr, len);
+}
+
+/// Cast a validated address range inside `window` into an aligned byte slice.
+pub fn sharedSliceIn(window: Window, addr: usize, len: usize) MpuError![]align(4) u8 {
+    try validateSharedWindowIn(window, addr, len);
     const ptr: [*]align(4) u8 = @ptrFromInt(addr);
     return ptr[0..len];
+}
+
+/// Cast a validated address range inside the default EK-RA8D2 window into a slice.
+pub fn sharedSlice(addr: usize, len: usize) MpuError![]align(4) u8 {
+    return sharedSliceIn(presets.ek_ra8d2.shared_sram, addr, len);
 }
 
 /// Split one contiguous shared buffer into two 32-byte-line-aligned ring slices
@@ -220,8 +262,8 @@ pub fn carvePair(mem: []align(4) u8) Ring.InitError!struct { tx: []align(4) u8, 
 /// by an enabled, writable, Normal Non-cacheable (`MAIR == 0x44`) MPU region.
 /// Device memory (`0x00..0x0F`) is rejected because `Ring` relies on unaligned
 /// byte copies across shared Normal memory.
-pub fn verifyNonCacheableMpu(bus: Bus, addr: usize, len: usize) MpuError!void {
-    try validateSharedWindow(addr, len);
+pub fn verifyNonCacheableMpuIn(bus: Bus, window: Window, addr: usize, len: usize) MpuError!void {
+    try validateSharedWindowIn(window, addr, len);
     const dregion = (bus.read32(MpuAddr.type_reg) >> 8) & 0xFF;
     if (dregion == 0) return error.NoRegions;
     if ((bus.read32(MpuAddr.ctrl) & 1) == 0) return error.MpuDisabled;
@@ -269,6 +311,11 @@ pub fn verifyNonCacheableMpu(bus: Bus, addr: usize, len: usize) MpuError!void {
     if (attr != normal_non_cacheable_attr) return error.CacheableOrUnmapped;
 }
 
+/// Verify MPU coverage for `[addr, addr + len)` inside the default EK-RA8D2 window.
+pub fn verifyNonCacheableMpu(bus: Bus, addr: usize, len: usize) MpuError!void {
+    return verifyNonCacheableMpuIn(bus, presets.ek_ra8d2.shared_sram, addr, len);
+}
+
 fn mairByte(mair0: u32, mair1: u32, attr_idx: u5) u8 {
     if (attr_idx < 4) {
         const shift: u5 = attr_idx * 8;
@@ -278,7 +325,7 @@ fn mairByte(mair0: u32, mair1: u32, attr_idx: u5) u8 {
     return @truncate(mair1 >> shift);
 }
 
-/// `Signal` implementation backed by `memoryBarrier()` and one RA8D2 IPC FIFO pair.
+/// `Signal` implementation backed by `memoryBarrier()` and one IPC FIFO pair.
 pub const IpcSignal = struct {
     bus: Bus,
     ipc_base: usize = base_addr,
@@ -396,6 +443,7 @@ pub const Channel = struct {
     }
 
     pub fn transport(self: *Channel) Transport {
+        if (!self.bound) self.bind();
         return self.link.transport();
     }
 
@@ -770,5 +818,44 @@ const ipc_unit_tests = struct {
         // Non-zero head/tail must be refused as HeadersNotRewritten.
         ch.out_ring.publishHead(1);
         try testing.expectError(error.HeadersNotRewritten, ch.resetAfterReformat());
+    }
+
+    test "Channel.transport auto-binds safely when called before explicit bind" {
+        var hw: FakeHardware = .{};
+        var a_to_b: [Layout.header_bytes + 64]u8 align(4) = undefined;
+        var b_to_a: [Layout.header_bytes + 64]u8 align(4) = undefined;
+        const sig_a = ipc.IpcSignal.init(.cpu0, .pair0, hw.bus());
+        const sig_b = ipc.IpcSignal.init(.cpu1, .pair0, hw.bus());
+        var ch_a = try ipc.Channel.init(&a_to_b, &b_to_a, sig_a);
+        var ch_b = try ipc.Channel.init(&b_to_a, &a_to_b, sig_b);
+        try ch_a.formatRings(true);
+
+        try testing.expect(!ch_a.bound);
+        try testing.expect(!ch_b.bound);
+        try ch_a.transport().send("ping");
+        try testing.expect(ch_a.bound);
+        try testing.expectEqual(@as(u32, 1), ch_a.ipc.doorbells_sent);
+
+        var rx: [8]u8 = undefined;
+        const n = try ch_b.transport().receive(&rx);
+        try testing.expect(ch_b.bound);
+        try testing.expectEqualStrings("ping", rx[0..n]);
+    }
+
+    test "parameterized window validation and MPU verification support non-EK-RA8D2 layouts" {
+        const custom_win: ipc.Window = .{ .base = 0x3000_0000, .size = 0x1_0000 };
+        try ipc.validateSharedWindowIn(custom_win, 0x3000_0000, 512);
+        try testing.expectError(error.OutsideSharedSram, ipc.validateSharedWindowIn(custom_win, ipc.shared_sram_base, 512));
+        try testing.expectError(error.OutsideSharedSram, ipc.validateSharedWindowIn(.{ .base = std.math.maxInt(usize) - 1023, .size = 2048 }, std.math.maxInt(usize) - 1023, 128));
+
+        var hw: FakeHardware = .{};
+        hw.mpu_rbar[4] = 0x3000_0000 | 0x03;
+        hw.mpu_rlar[4] = 0x3000_FFE0 | 1 | (1 << 1);
+        try ipc.verifyNonCacheableMpuIn(hw.bus(), custom_win, 0x3000_0000, 4096);
+        try testing.expectError(error.OutsideSharedSram, ipc.verifyNonCacheableMpu(hw.bus(), 0x3000_0000, 4096));
+
+        const sig = ipc.IpcSignal.init(.cpu0, .pair0, hw.bus()).withBase(ipc.ns_base_addr);
+        try testing.expectEqual(ipc.ns_base_addr, sig.ipc_base);
+        ipc.memoryBarrier();
     }
 };

@@ -22,6 +22,15 @@ pub const Step = enum { idle, greeted, answered };
 /// A server over `routes`, a tuple of `.{ method, handler }` pairs, with
 /// bodies of at most `max_body` bytes.
 pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes: anytype) type {
+    for (routes, 0..) |a, i| {
+        const method_a: u16 = a[0];
+        for (routes, 0..) |b, j| {
+            if (j > i) {
+                const method_b: u16 = b[0];
+                if (method_a == method_b) @compileError("duplicate route method id");
+            }
+        }
+    }
     return struct {
         const Self = @This();
         pub const Env = envelope.Envelope(max_body);
@@ -43,6 +52,7 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
             const got = try self.inbox.next(self.wire) orelse return .idle;
             switch (got.kind) {
                 Kind.hello => {
+                    if (self.peer_caps != null) return error.Unexpected;
                     const caps = try link.admit(self.wire, got.payload, tx);
                     const hello: envelope.Hello = .{ .caps = self.caps };
                     try link.post(self.wire, envelope.Hello, Kind.hello, hello, tx);
@@ -67,12 +77,7 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
             tx: []u8,
         ) Error!void {
             if (self.peer_caps == null) return error.NotReady;
-            var body: [codec.maxSize(T)]u8 = undefined;
-            const event: Env.Event = .{
-                .topic = topic,
-                .payload = try codec.encode(T, payload, &body),
-            };
-            try link.post(self.wire, Env.Event, Kind.event, event, tx);
+            try self.wire.send(try Env.frameEvent(topic, T, payload, tx));
         }
 
         fn serve(self: *Self, payload: []const u8, tx: []u8) Error!void {
@@ -103,13 +108,11 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
             };
             // A reply that breaks its own bounds is the handler's failure, and
             // the caller is told so rather than left waiting.
-            var body: [codec.maxSize(Reply)]u8 = undefined;
-            const bytes = codec.encode(Reply, reply, &body) catch
-                return self.respond(request.id, .{ .err = .failed }, tx);
-            if (bytes.len > max_body) {
-                return self.respond(request.id, .{ .err = .failed }, tx);
-            }
-            return self.respond(request.id, .{ .ok = bytes }, tx);
+            const encoded = Env.frameResponseOk(request.id, Reply, reply, tx) catch |err| switch (err) {
+                error.Oversize => return self.respond(request.id, .{ .err = .failed }, tx),
+                else => return err,
+            };
+            try self.wire.send(encoded);
         }
 
         fn respond(self: *Self, id: u32, result: Env.Result, tx: []u8) Error!void {

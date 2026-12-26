@@ -52,4 +52,45 @@ pub fn build(b: *std.Build) void {
         const tests = b.addTest(.{ .root_module = test_module });
         test_step.dependOn(&b.addRunArtifact(tests).step);
     }
+
+    const freestanding_step = b.step("check-freestanding", "Verify freestanding ARM and ARM64 compilation");
+    const probe = b.addWriteFiles().add("freestanding_probe.zig",
+        \\const rpc = @import("fw_rpc");
+        \\export fn fw_rpc_barrier_probe() void {
+        \\    rpc.ipc.memoryBarrier();
+        \\}
+        \\comptime {
+        \\    _ = rpc.Client(2, 64);
+        \\    _ = rpc.Server(u32, 64, .{});
+        \\    _ = rpc.ipc.Channel;
+        \\    _ = rpc.ipc.verifyNonCacheableMpuIn;
+        \\}
+        \\
+    );
+    const freestanding_targets = [_]std.Target.Query{
+        .{
+            .cpu_arch = .thumb,
+            .os_tag = .freestanding,
+            .abi = .eabihf,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m85 },
+        },
+        .{
+            .cpu_arch = .aarch64,
+            .os_tag = .freestanding,
+            .abi = .none,
+        },
+    };
+    for (freestanding_targets) |query| {
+        const fs_mod = b.createModule(.{
+            .root_source_file = probe,
+            .target = b.resolveTargetQuery(query),
+            .optimize = .ReleaseSmall,
+        });
+        fs_mod.addImport("fw_rpc", module);
+        const obj = b.addObject(.{
+            .name = "fw_rpc_freestanding_check",
+            .root_module = fs_mod,
+        });
+        freestanding_step.dependOn(&obj.step);
+    }
 }

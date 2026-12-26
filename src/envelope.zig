@@ -106,5 +106,71 @@ pub fn Envelope(comptime max_body: usize) type {
             frame.maxSize(Hello),
             frame.maxSize(Fault),
         );
+
+        /// Encode a `Request` frame directly into `tx` with no intermediate stack buffer.
+        pub fn frameRequest(
+            id: u32,
+            method: u16,
+            comptime Args: type,
+            args: Args,
+            tx: []u8,
+        ) codec.Error![]u8 {
+            const prefix = frame.Header.bytes + @sizeOf(u32) + @sizeOf(u16) + @sizeOf(codec.Len);
+            const body_len = try codec.size(Args, args);
+            if (body_len > max_body) return error.Oversize;
+            const total = std.math.add(usize, prefix, body_len) catch return error.Oversize;
+            const wire_len = std.math.cast(u32, total - frame.Header.bytes) orelse return error.Oversize;
+            if (tx.len < total) return error.NoSpace;
+            _ = try codec.encode(Args, args, tx[prefix..]);
+            const header: frame.Header = .{ .length = wire_len, .kind = Kind.request };
+            header.write(tx[0..frame.Header.bytes]);
+            std.mem.writeInt(u32, tx[frame.Header.bytes..][0..4], id, .little);
+            std.mem.writeInt(u16, tx[frame.Header.bytes + 4 ..][0..2], method, .little);
+            std.mem.writeInt(codec.Len, tx[frame.Header.bytes + 6 ..][0..4], @intCast(body_len), .little);
+            return tx[0..total];
+        }
+
+        /// Encode an `.ok` `Response` frame directly into `tx` with no intermediate stack buffer.
+        pub fn frameResponseOk(
+            id: u32,
+            comptime Reply: type,
+            reply: Reply,
+            tx: []u8,
+        ) codec.Error![]u8 {
+            const prefix = frame.Header.bytes + @sizeOf(u32) + @sizeOf(ResultTag) + @sizeOf(codec.Len);
+            const body_len = try codec.size(Reply, reply);
+            if (body_len > max_body) return error.Oversize;
+            const total = std.math.add(usize, prefix, body_len) catch return error.Oversize;
+            const wire_len = std.math.cast(u32, total - frame.Header.bytes) orelse return error.Oversize;
+            if (tx.len < total) return error.NoSpace;
+            _ = try codec.encode(Reply, reply, tx[prefix..]);
+            const header: frame.Header = .{ .length = wire_len, .kind = Kind.response };
+            header.write(tx[0..frame.Header.bytes]);
+            std.mem.writeInt(u32, tx[frame.Header.bytes..][0..4], id, .little);
+            tx[frame.Header.bytes + 4] = @backingInt(ResultTag.ok);
+            std.mem.writeInt(codec.Len, tx[frame.Header.bytes + 5 ..][0..4], @intCast(body_len), .little);
+            return tx[0..total];
+        }
+
+        /// Encode an `Event` frame directly into `tx` with no intermediate stack buffer.
+        pub fn frameEvent(
+            topic: u16,
+            comptime T: type,
+            payload: T,
+            tx: []u8,
+        ) codec.Error![]u8 {
+            const prefix = frame.Header.bytes + @sizeOf(u16) + @sizeOf(codec.Len);
+            const body_len = try codec.size(T, payload);
+            if (body_len > max_body) return error.Oversize;
+            const total = std.math.add(usize, prefix, body_len) catch return error.Oversize;
+            const wire_len = std.math.cast(u32, total - frame.Header.bytes) orelse return error.Oversize;
+            if (tx.len < total) return error.NoSpace;
+            _ = try codec.encode(T, payload, tx[prefix..]);
+            const header: frame.Header = .{ .length = wire_len, .kind = Kind.event };
+            header.write(tx[0..frame.Header.bytes]);
+            std.mem.writeInt(u16, tx[frame.Header.bytes..][0..2], topic, .little);
+            std.mem.writeInt(codec.Len, tx[frame.Header.bytes + 2 ..][0..4], @intCast(body_len), .little);
+            return tx[0..total];
+        }
     };
 }

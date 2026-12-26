@@ -26,3 +26,5 @@ jobs:
         run: zig fmt --check build.zig src tests
       - name: Run unit tests
         run: zig build test --summary all
+      - name: Verify freestanding ARM and ARM64 build
+        run: zig build check-freestanding

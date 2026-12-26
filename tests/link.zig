@@ -187,3 +187,53 @@ test "sticky oversize header in inbox does not drain subsequent transport bytes"
     try testing.expectError(error.Oversize, inbox.next(loop.b()));
     try testing.expectEqual(queued_before, loop.b().poll());
 }
+
+test "Inbox drains an already-buffered complete frame before reading a broken transport" {
+    const CoalescedThenDown = struct {
+        payload: []const u8,
+        delivered: bool = false,
+        receives: usize = 0,
+
+        fn transport(self: *@This()) rpc.Transport {
+            return .{ .ctx = self, .vtable = &.{ .send = send, .receive = receive, .poll = poll } };
+        }
+        fn send(_: *anyopaque, _: []const u8) rpc.Transport.Error!void {}
+        fn receive(ctx: *anyopaque, into: []u8) rpc.Transport.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.receives += 1;
+            if (!self.delivered) {
+                self.delivered = true;
+                @memcpy(into[0..self.payload.len], self.payload);
+                return self.payload.len;
+            }
+            return error.LinkDown;
+        }
+        fn poll(_: *anyopaque) usize {
+            return 1;
+        }
+    };
+
+    var wire_bytes: [2 * max_frame]u8 = undefined;
+    const f1 = try rpc.frame.encode(Blob, 11, .{ .addr = 1, .data = "one" }, &wire_bytes);
+    const f2 = try rpc.frame.encode(Blob, 22, .{ .addr = 2, .data = "two" }, wire_bytes[f1.len..]);
+    const combined = wire_bytes[0 .. f1.len + f2.len];
+
+    var src: CoalescedThenDown = .{ .payload = combined };
+    var rx: [2 * max_frame]u8 = undefined;
+    var inbox: rpc.link.Inbox = .{ .buf = &rx };
+
+    const first = (try inbox.next(src.transport())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 11), first.kind);
+    try testing.expectEqualDeep(Blob{ .addr = 1, .data = "one" }, try rpc.codec.decode(Blob, first.payload));
+    try testing.expectEqual(@as(usize, 1), src.receives);
+
+    // Frame 2 is already buffered in rx: must be returned without touching the broken transport.
+    const second = (try inbox.next(src.transport())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 22), second.kind);
+    try testing.expectEqualDeep(Blob{ .addr = 2, .data = "two" }, try rpc.codec.decode(Blob, second.payload));
+    try testing.expectEqual(@as(usize, 1), src.receives);
+
+    // Once buffered frames are drained, the transport error surfaces.
+    try testing.expectError(error.LinkDown, inbox.next(src.transport()));
+    try testing.expectEqual(@as(usize, 2), src.receives);
+}

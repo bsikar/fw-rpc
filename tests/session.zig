@@ -382,15 +382,17 @@ test "malformed response union tag fails closed without freeing in-flight pendin
     try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
 }
 
-test "invalid re-handshake preserves established peer_caps and pending calls" {
+test "mid-session re-handshake is rejected as Unexpected without clobbering state" {
     var rig: Rig = undefined;
     rig.init();
     try rig.open();
     const id = try rig.client.call(service.Add, Method.add, .{ .a = 4, .b = 6 }, 88, &rig.tx);
 
-    // Server sends a corrupt Hello with bad magic -> client rejects without clobbering state.
+    // Client rejects both valid and corrupt mid-session Hello without clobbering state.
+    try rig.toClient(rpc.Hello, rpc.Kind.hello, .{ .caps = 0xCAFE_BABE });
+    try testing.expectError(error.Unexpected, rig.client.poll(&rig.tx));
     try rig.toClient(rpc.Hello, rpc.Kind.hello, .{ .magic = 0xDEAD_BEEF, .caps = 0 });
-    try testing.expectError(error.BadMagic, rig.client.poll(&rig.tx));
+    try testing.expectError(error.Unexpected, rig.client.poll(&rig.tx));
     try testing.expectEqual(@as(?u32, service.caps.server), rig.client.peer_caps);
     try testing.expectEqual(@as(usize, 1), rig.client.pending.count());
 
@@ -400,6 +402,11 @@ test "invalid re-handshake preserves established peer_caps and pending calls" {
     try testing.expectEqual(id, resp.id);
     try testing.expectEqual(@as(usize, 88), resp.waiter);
     try testing.expectEqual(@as(u32, 10), (try rpc.codec.decode(service.Sum, resp.result.ok)).sum);
+
+    // Server also rejects mid-session Hello without mutating peer_caps.
+    try rig.toServer(rpc.Hello, rpc.Kind.hello, .{ .caps = 0x1234_5678 });
+    try testing.expectError(error.Unexpected, rig.server.poll(&rig.tx));
+    try testing.expectEqual(@as(?u32, service.caps.client), rig.server.peer_caps);
 }
 
 test "unexpected frame kinds and oversize or pre-handshake server emits fail closed" {
@@ -431,4 +438,46 @@ test "unexpected frame kinds and oversize or pre-handshake server emits fail clo
     const huge: [Env.Event.max_len.payload + 1]u8 = @splat('Z');
     try testing.expectError(error.Oversize, rig.server.emit(HugeMsg, 7, .{ .data = &huge }, &rig.tx));
     try testing.expectEqual(@as(?service.Client.Incoming, null), try rig.client.poll(&rig.tx));
+}
+
+test "Client.call, Server.run, and Server.emit encode directly into tx without stack-sizing to max_len" {
+    // 16 MiB max_len exceeds default OS thread stacks; any [codec.maxSize(T)]u8 stack
+    // temporary would overflow immediately.
+    const LargeCapMsg = struct {
+        data: []const u8,
+        pub const max_len = .{ .data = 16 * 1024 * 1024 };
+    };
+    const Ctx = struct {};
+    const Handlers = struct {
+        fn echo(_: *Ctx, args: LargeCapMsg) rpc.Outcome(LargeCapMsg) {
+            return .{ .ok = args };
+        }
+    };
+    const BigEnv = rpc.Envelope(64);
+    const BigClient = rpc.Client(2, 64);
+    const BigServer = rpc.Server(Ctx, 64, .{.{ @as(u16, 1), Handlers.echo }});
+
+    var wires: [2][256]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var client_rx: [BigEnv.max_frame]u8 = undefined;
+    var server_rx: [BigEnv.max_frame]u8 = undefined;
+    var tx: [BigEnv.max_frame]u8 = undefined;
+    var ctx: Ctx = .{};
+
+    var client = BigClient.init(loop.a(), &client_rx, 1);
+    var server = BigServer.init(loop.b(), &server_rx, &ctx, 2);
+    try client.greet(&tx);
+    try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
+    try testing.expectEqual(@as(u32, 2), ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).ready);
+
+    const id = try client.call(LargeCapMsg, 1, .{ .data = "lean" }, 9, &tx);
+    try testing.expectEqual(rpc.Step.answered, try server.poll(&tx));
+    const resp = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id, resp.id);
+    try testing.expectEqualStrings("lean", (try rpc.codec.decode(LargeCapMsg, resp.result.ok)).data);
+
+    try server.emit(LargeCapMsg, 3, .{ .data = "evt" }, &tx);
+    const ev = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).event;
+    try testing.expectEqual(@as(u16, 3), ev.topic);
+    try testing.expectEqualStrings("evt", (try rpc.codec.decode(LargeCapMsg, ev.payload)).data);
 }
