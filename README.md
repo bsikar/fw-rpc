@@ -2,7 +2,7 @@
 
 Freestanding zero-heap RPC core shared by [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware),
 [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), and
-[bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader): frame header, comptime struct codec,
+[bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader): frame header, comptime struct codec,
 polled request/response/event sessions, and transport-agnostic links (loopback, message queue,
 and dual-core shared-memory rings). Message sets and OS/wire transports live with their owners.
 
@@ -130,4 +130,4 @@ zig build test --summary all
 Part of the RA8 Zig stack alongside [bsikar/ra8-target-model](https://github.com/bsikar/ra8-target-model),
 [bsikar/zig-mcp](https://github.com/bsikar/zig-mcp), [bsikar/ra8-firmware](https://github.com/bsikar/ra8-firmware),
 [bsikar/ra8-emulator](https://github.com/bsikar/ra8-emulator), and
-[bsikar/ra8-ereader](https://github.com/bsikar/ra8-ereader).
+[bsikar/ra8-dap-ereader](https://github.com/bsikar/ra8-dap-ereader).
