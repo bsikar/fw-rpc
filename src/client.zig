@@ -57,8 +57,12 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
             waiter: usize,
             tx: []u8,
         ) Error!u32 {
-            var body: [codec.maxSize(Args)]u8 = undefined;
-            return self.callBytes(method, try codec.encode(Args, args, &body), waiter, tx);
+            if (self.peer_caps == null) return error.NotReady;
+            const id = try self.pending.add(waiter);
+            errdefer _ = self.pending.remove(id);
+
+            try self.wire.send(try Env.frameRequest(id, method, Args, args, tx));
+            return id;
         }
 
         /// Send a request whose arguments are already encoded, and return its
@@ -88,6 +92,7 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
             const got = try self.inbox.next(self.wire) orelse return null;
             switch (got.kind) {
                 Kind.hello => {
+                    if (self.peer_caps != null) return error.Unexpected;
                     const caps = try link.admit(self.wire, got.payload, tx);
                     self.peer_caps = caps;
                     return .{ .ready = caps };

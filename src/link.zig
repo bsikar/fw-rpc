@@ -87,15 +87,19 @@ pub const Inbox = struct {
 
         if (self.buf.len < frame.Header.bytes) return error.NoSpace;
         const room = self.buf.len - frame.Header.bytes;
-        if (self.have >= frame.Header.bytes and frame.Header.read(self.buf[0..frame.Header.bytes]).length > room) {
-            return error.Oversize;
-        }
+        if (try self.take(room)) |got| return got;
+
         if (from.poll() != 0) {
             const avail = self.buf.len - self.have;
             const got_len = try from.receive(self.buf[self.have..]);
             if (got_len > avail) return error.BadMessage;
             self.have += got_len;
+            return self.take(room);
         }
+        return null;
+    }
+
+    fn take(self: *Inbox, room: usize) Error!?frame.Frame {
         const got = frame.split(self.buf[0..self.have], room) catch |err| switch (err) {
             error.Truncated => return null,
             else => return err,
