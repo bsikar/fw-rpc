@@ -144,3 +144,27 @@ test "frame.split enforces max_payload == 0 and frame.encode rejects sub-header 
         for (tiny) |byte| try testing.expectEqual(@as(u8, 0x5A), byte);
     }
 }
+
+test "frame.encode reports Oversize before NoSpace even for sub-header buffers and leaves output untouched" {
+    const over: Blob = .{ .addr = 7, .data = "0123456789abcdefX" };
+    for (0..Header.bytes + 4) |len| {
+        var out: [Header.bytes + 4]u8 = @splat(0xCC);
+        try testing.expectError(error.Oversize, frame.encode(Blob, 9, over, out[0..len]));
+        for (out) |b| try testing.expectEqual(@as(u8, 0xCC), b);
+    }
+}
+
+test "frame.encode supports multi-slice structs whose comptime maxSize exceeds u32 max when payload fits" {
+    const MultiHuge = struct {
+        a: []const u8,
+        b: []const u8,
+        pub const max_len = .{ .a = 0x8000_0000, .b = 0x8000_0000 };
+    };
+    var out: [64]u8 = undefined;
+    const wire = try frame.encode(MultiHuge, 0x42, .{ .a = "hi", .b = "!" }, &out);
+    const split = try frame.split(wire, 64);
+    try testing.expectEqual(@as(u16, 0x42), split.kind);
+    const back = try rpc.codec.decode(MultiHuge, split.payload);
+    try testing.expectEqualStrings("hi", back.a);
+    try testing.expectEqualStrings("!", back.b);
+}

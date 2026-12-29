@@ -97,3 +97,59 @@ test "direct envelope frame helpers match frame.encode byte for byte" {
     try testing.expectError(error.NoSpace, Env.frameResponseOk(1, Msg, sample, &tiny));
     try testing.expectError(error.NoSpace, Env.frameEvent(1, Msg, sample, &tiny));
 }
+
+test "raw zero refusal code is rejected on both encode and decode without modifying output" {
+    const raw_zero: rpc.Code = @fromBackingInt(0);
+    var out: [32]u8 = @splat(0x7E);
+    try testing.expect(!raw_zero.isValid());
+    try testing.expect(rpc.Code.unknown_method.isValid());
+    try testing.expect(@as(rpc.Code, @fromBackingInt(rpc.Code.first_app)).isValid());
+
+    try testing.expectError(error.BadTag, rpc.codec.encode(rpc.Fault, .{ .code = raw_zero }, &out));
+    for (out) |b| try testing.expectEqual(@as(u8, 0x7E), b);
+
+    const bad_resp: Env.Response = .{ .id = 1, .result = .{ .err = raw_zero } };
+    try testing.expectError(error.BadTag, rpc.codec.encode(Env.Response, bad_resp, &out));
+    for (out) |b| try testing.expectEqual(@as(u8, 0x7E), b);
+
+    // Wire Fault with code == 0, version == 1 -> BadTag.
+    try testing.expectError(error.BadTag, rpc.codec.decode(rpc.Fault, &.{ 0x00, 0x00, 0x01, 0x00 }));
+    // Wire Response with id == 1, tag == err(1), code == 0 -> BadTag.
+    try testing.expectError(
+        error.BadTag,
+        rpc.codec.decode(Env.Response, &.{ 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 }),
+    );
+}
+
+test "Envelope(0) allows empty bodies, rejects non-empty bodies, and preserves tx on error" {
+    const ZeroEnv = rpc.Envelope(0);
+    const OneByte = struct { x: u8 };
+    var tx: [ZeroEnv.max_frame]u8 = @splat(0xA5);
+
+    const req = try ZeroEnv.frameRequest(1, 2, messages.Empty, .{}, &tx);
+    const req_f = try rpc.frame.split(req, ZeroEnv.max_frame);
+    const dec_req = try rpc.codec.decode(ZeroEnv.Request, req_f.payload);
+    try testing.expectEqual(@as(u32, 1), dec_req.id);
+    try testing.expectEqual(@as(usize, 0), dec_req.args.len);
+
+    const resp = try ZeroEnv.frameResponseOk(1, messages.Empty, .{}, &tx);
+    const resp_f = try rpc.frame.split(resp, ZeroEnv.max_frame);
+    const dec_resp = try rpc.codec.decode(ZeroEnv.Response, resp_f.payload);
+    try testing.expectEqual(@as(usize, 0), dec_resp.result.ok.len);
+
+    const ev = try ZeroEnv.frameEvent(9, messages.Empty, .{}, &tx);
+    const ev_f = try rpc.frame.split(ev, ZeroEnv.max_frame);
+    const dec_ev = try rpc.codec.decode(ZeroEnv.Event, ev_f.payload);
+    try testing.expectEqual(@as(usize, 0), dec_ev.payload.len);
+
+    @memset(&tx, 0xA5);
+    try testing.expectError(error.Oversize, ZeroEnv.frameRequest(1, 2, OneByte, .{ .x = 1 }, &tx));
+    try testing.expectError(error.Oversize, ZeroEnv.frameResponseOk(1, OneByte, .{ .x = 1 }, &tx));
+    try testing.expectError(error.Oversize, ZeroEnv.frameEvent(1, OneByte, .{ .x = 1 }, &tx));
+    for (tx) |b| try testing.expectEqual(@as(u8, 0xA5), b);
+}
+
+test "Hello.check reports BadMagic before VersionMismatch when both are wrong" {
+    const both_bad: rpc.Hello = .{ .magic = 0x1234_5678, .version = 99, .caps = 0 };
+    try testing.expectError(error.BadMagic, both_bad.check());
+}

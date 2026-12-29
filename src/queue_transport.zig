@@ -125,6 +125,7 @@ pub const QueueTransport = struct {
     fn receive(ctx: *anyopaque, into: []u8) Transport.Error!usize {
         const self = from(ctx);
         if (self.broken) |err| return err;
+        if (self.at > self.end or self.end > self.rx_message.len) return self.fail(error.BadMessage);
 
         var done: usize = 0;
         while (done < into.len) {
@@ -159,6 +160,7 @@ pub const QueueTransport = struct {
     fn poll(ctx: *anyopaque) usize {
         const self = from(ctx);
         if (self.broken != null) return 1;
+        if (self.at > self.end or self.end > self.rx_message.len) return 1;
         return (self.end - self.at) +| (self.in.waiting() *| room(self.in));
     }
 };

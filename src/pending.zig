@@ -8,6 +8,7 @@
 /// The waiter is a number of the caller's choosing: an index, a handle, a
 /// pointer as an integer. The table only keeps it and hands it back.
 pub fn Pending(comptime capacity: usize) type {
+    if (capacity > std.math.maxInt(u32)) @compileError("Pending capacity exceeds u32 request id space");
     return struct {
         const Self = @This();
         const Slot = struct { id: u32, waiter: usize };

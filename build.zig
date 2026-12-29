@@ -75,6 +75,12 @@ pub fn build(b: *std.Build) void {
             .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m85 },
         },
         .{
+            .cpu_arch = .thumb,
+            .os_tag = .freestanding,
+            .abi = .eabihf,
+            .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m33 },
+        },
+        .{
             .cpu_arch = .aarch64,
             .os_tag = .freestanding,
             .abi = .none,

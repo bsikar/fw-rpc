@@ -5,7 +5,7 @@
 //!
 //! The order of every step is the contract with the other core:
 //!
-//! * writing: copy the data, barrier, publish `head`, notify;
+//! * writing: read `tail`, barrier, copy the data, barrier, publish `head`, notify;
 //! * reading: read `head`, barrier, copy the data, barrier, publish `tail`.
 //!
 //! So data is in place before the index that reveals it, and a byte is not
@@ -64,6 +64,7 @@ pub const RingTransport = struct {
         if (bytes.len > self.out.free(indices)) return error.LinkFull;
         if (bytes.len == 0) return;
 
+        self.signal.barrier();
         self.out.write(indices.head, bytes);
         self.signal.barrier();
         self.out.publishHead(self.out.advance(indices.head, @intCast(bytes.len)));

@@ -57,11 +57,13 @@ pub fn maxSize(comptime T: type) comptime_int {
 ///
 /// `out` is untouched on error.
 pub fn encode(comptime T: type, kind: u16, value: T, out: []u8) Error![]u8 {
-    comptime std.debug.assert(codec.maxSize(T) <= std.math.maxInt(u32));
-    if (out.len < Header.bytes) return error.NoSpace;
+    const payload_len = try codec.size(T, value);
+    const wire_len = std.math.cast(u32, payload_len) orelse return error.Oversize;
+    const total = std.math.add(usize, Header.bytes, payload_len) catch return error.Oversize;
+    if (out.len < total) return error.NoSpace;
 
     const payload = try codec.encode(T, value, out[Header.bytes..]);
-    const header: Header = .{ .length = @intCast(payload.len), .kind = kind };
+    const header: Header = .{ .length = wire_len, .kind = kind };
     header.write(out[0..Header.bytes]);
     return out[0 .. Header.bytes + payload.len];
 }

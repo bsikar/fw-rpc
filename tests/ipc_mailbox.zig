@@ -74,7 +74,7 @@ const FakeIpcBus = struct {
     fn read32(ctx: *anyopaque, addr: usize) u32 {
         const self = from(ctx);
         for (0..ipc.ChannelGeom.count) |ch| {
-            const c: u8 = @intCast(ch);
+            const c: u2 = @intCast(ch);
             if (addr == ipc.channelRegAddr(ipc.base_addr, c, ipc.ChannelReg.sta)) return self.channels[ch].sta();
             if (addr == ipc.channelRegAddr(ipc.base_addr, c, ipc.ChannelReg.rxd)) return self.channels[ch].readRxd();
         }
@@ -84,7 +84,7 @@ const FakeIpcBus = struct {
     fn write32(ctx: *anyopaque, addr: usize, value: u32) void {
         const self = from(ctx);
         for (0..ipc.ChannelGeom.count) |ch| {
-            const c: u8 = @intCast(ch);
+            const c: u2 = @intCast(ch);
             if (addr == ipc.channelRegAddr(ipc.base_addr, c, ipc.ChannelReg.txd)) {
                 self.channels[ch].writeTxd(value);
                 return;
@@ -112,7 +112,7 @@ const EventMsg = struct {
 };
 
 const max_body = 64;
-const max_frame = rpc.frame.maxSize(rpc.Envelope(max_body).Response);
+const max_frame = rpc.Envelope(max_body).max_frame;
 
 const M33Service = struct {
     calls: u32 = 0,

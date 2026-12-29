@@ -321,3 +321,162 @@ test "adversarial: corrupted shared-memory Ring headers stick as BadMessage unti
     rt.reset();
     try wire.send("hi");
 }
+
+test "adversarial PRNG: pre-handshake server and client hold invariants under damaged and random frames" {
+    var prng = std.Random.DefaultPrng.init(0x5241_3850_5245_4853);
+    const rand = prng.random();
+    var buf: [Limits.input]u8 = undefined;
+    var server_greeted: usize = 0;
+    var client_ready: usize = 0;
+
+    for (0..3_000) |round| {
+        const seed = corpus[round % corpus.len];
+        const in = if (rand.boolean()) mutate(rand, seed, &buf) else blk: {
+            const len = rand.uintAtMost(usize, buf.len);
+            rand.bytes(buf[0..len]);
+            break :blk buf[0..len];
+        };
+
+        // Pre-handshake server fed hostile input.
+        {
+            var rig: service.Rig = undefined;
+            rig.init();
+            try rig.loop.a().send(in);
+            for (0..Limits.polls) |_| switch (rig.server.poll(&rig.tx) catch break) {
+                .idle => break,
+                .greeted => server_greeted += 1,
+                .answered => {},
+            };
+            try wellFormed(rig.loop.a(), &.{ Kind.hello, Kind.response, Kind.fault });
+        }
+
+        // Un-greeted client fed hostile input: must NEVER become ready.
+        {
+            var rig: service.Rig = undefined;
+            rig.init();
+            try rig.loop.b().send(in);
+            for (0..Limits.polls) |_| {
+                const inc = (rig.client.poll(&rig.tx) catch break) orelse break;
+                try testing.expect(inc != .ready);
+            }
+            try testing.expectEqual(@as(?u32, null), rig.client.peer_caps);
+            try wellFormed(rig.loop.b(), &.{Kind.fault});
+        }
+
+        // Greeted (awaiting server Hello) client fed hostile input.
+        {
+            var rig: service.Rig = undefined;
+            rig.init();
+            try rig.client.greet(&rig.tx);
+            var drain: [Env.max_frame]u8 = undefined;
+            _ = try rig.loop.b().receive(&drain);
+            try rig.loop.b().send(in);
+            for (0..Limits.polls) |_| {
+                const inc = (rig.client.poll(&rig.tx) catch break) orelse break;
+                if (inc == .ready) client_ready += 1;
+            }
+            try wellFormed(rig.loop.b(), &.{Kind.fault});
+        }
+    }
+    try testing.expect(server_greeted > 0);
+    try testing.expect(client_ready > 0);
+}
+
+test "adversarial PRNG: stateful session with transient LinkFull backpressure never leaks waiters or duplicates side effects" {
+    var prng = std.Random.DefaultPrng.init(0x5241_3853_4553_5301);
+    const rand = prng.random();
+
+    const SmallWireRig = struct {
+        a_to_b: [48]u8 = undefined,
+        b_to_a: [48]u8 = undefined,
+        loop: rpc.Loopback = undefined,
+        board: service.Board = .{},
+        c_rx: [Env.max_frame]u8 = undefined,
+        s_rx: [Env.max_frame]u8 = undefined,
+        tx: [Env.max_frame]u8 = undefined,
+        client: service.Client = undefined,
+        server: service.Server = undefined,
+    };
+
+    var rig: SmallWireRig = .{};
+    rig.loop = rpc.Loopback.init(&rig.a_to_b, &rig.b_to_a);
+    rig.client = service.Client.init(rig.loop.a(), &rig.c_rx, service.caps.client);
+    rig.server = service.Server.init(rig.loop.b(), &rig.s_rx, &rig.board, service.caps.server);
+
+    try rig.client.greet(&rig.tx);
+    try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
+    _ = (try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult;
+
+    var sent_calls: u32 = 0;
+    var received_replies: u32 = 0;
+    var link_full_hits: u32 = 0;
+    var events_emitted: u32 = 0;
+    var events_received: u32 = 0;
+
+    for (0..2_000) |_| {
+        switch (rand.uintLessThan(u8, 4)) {
+            0 => {
+                // Client attempts a call.
+                const a = rand.int(u32);
+                const b = rand.int(u32);
+                if (rig.client.call(service.Add, service.Method.add, .{ .a = a, .b = b }, @as(usize, a +% b), &rig.tx)) |_| {
+                    sent_calls += 1;
+                } else |err| {
+                    try testing.expect(err == error.TableFull or err == error.LinkFull);
+                    if (err == error.LinkFull) link_full_hits += 1;
+                }
+            },
+            1 => {
+                // Server polls (may hit LinkFull and stage the reply!).
+                if (rig.server.poll(&rig.tx)) |_| {} else |err| {
+                    try testing.expectEqual(error.LinkFull, err);
+                    link_full_hits += 1;
+                }
+            },
+            2 => {
+                // Server attempts to emit an event.
+                if (rig.server.emit(service.Sum, 1, .{ .sum = events_emitted }, &rig.tx)) |_| {
+                    events_emitted += 1;
+                } else |err| {
+                    try testing.expectEqual(error.LinkFull, err);
+                    link_full_hits += 1;
+                }
+            },
+            else => {
+                // Client polls responses and events.
+                if (try rig.client.poll(&rig.tx)) |inc| switch (inc) {
+                    .response => |resp| {
+                        const sum = try rpc.codec.decode(service.Sum, resp.result.ok);
+                        try testing.expectEqual(@as(u32, @truncate(resp.waiter)), sum.sum);
+                        received_replies += 1;
+                    },
+                    .event => events_received += 1,
+                    .ready => return error.TestUnexpectedResult,
+                };
+            },
+        }
+    }
+
+    // Drain everything remaining; every single call and event must complete cleanly.
+    for (0..256) |_| {
+        _ = rig.server.poll(&rig.tx) catch |err| {
+            try testing.expectEqual(error.LinkFull, err);
+        };
+        while (try rig.client.poll(&rig.tx)) |inc| switch (inc) {
+            .response => |resp| {
+                const sum = try rpc.codec.decode(service.Sum, resp.result.ok);
+                try testing.expectEqual(@as(u32, @truncate(resp.waiter)), sum.sum);
+                received_replies += 1;
+            },
+            .event => events_received += 1,
+            .ready => return error.TestUnexpectedResult,
+        };
+    }
+
+    try testing.expectEqual(@as(usize, 0), rig.client.pending.count());
+    try testing.expectEqual(sent_calls, received_replies);
+    try testing.expectEqual(sent_calls, rig.board.calls);
+    try testing.expectEqual(events_emitted, events_received);
+    try testing.expect(sent_calls > 100);
+    try testing.expect(link_full_hits > 0);
+}

@@ -117,7 +117,12 @@ fn shapeMax(comptime how: Shape) comptime_int {
 
 fn shapeSize(comptime how: Shape, value: anytype) Error!usize {
     switch (how) {
-        .int, .tag => |Int| return @sizeOf(Int),
+        .int => |Int| return @sizeOf(Int),
+        .tag => |Int| {
+            const TagT = @TypeOf(value);
+            if (@hasDecl(TagT, "isValid") and !value.isValid()) return error.BadTag;
+            return @sizeOf(Int);
+        },
         .none => return 0,
         .bytes => |max| {
             if (value.len > max) return error.Oversize;
@@ -156,7 +161,11 @@ fn put(comptime how: Shape, value: anytype, out: []u8, at: *usize) void {
 fn take(comptime T: type, comptime how: Shape, rest: *[]const u8) Error!T {
     switch (how) {
         .int => |Int| return takeInt(Int, rest),
-        .tag => |Int| return std.enums.fromInt(T, try takeInt(Int, rest)) orelse error.BadTag,
+        .tag => |Int| {
+            const val = std.enums.fromInt(T, try takeInt(Int, rest)) orelse return error.BadTag;
+            if (@hasDecl(T, "isValid") and !val.isValid()) return error.BadTag;
+            return val;
+        },
         .none => return {},
         .bytes => |max| return takeBytes(max, rest),
         .choice => {
@@ -235,6 +244,9 @@ fn TagInt(comptime Union: type) type {
 /// Only the widths whose size is their bit count: no `u24`, no `usize`-shaped
 /// surprises that change with the target.
 fn wireInt(comptime Int: type) type {
+    if (Int == usize or Int == isize) {
+        @compileError(@typeName(Int) ++ " changes width with the target; use a fixed-width integer");
+    }
     switch (@typeInfo(Int).int.bits) {
         8, 16, 32, 64 => return Int,
         else => @compileError(@typeName(Int) ++ " is not 8, 16, 32 or 64 bits wide"),
@@ -245,9 +257,9 @@ fn bound(comptime Owner: type, comptime name: []const u8) usize {
     if (!@hasDecl(Owner, "max_len") or !@hasField(@TypeOf(Owner.max_len), name)) {
         @compileError(@typeName(Owner) ++ "." ++ name ++ ": slice needs a bound in max_len");
     }
-    const max: usize = @field(Owner.max_len, name);
-    if (max > std.math.maxInt(Len)) {
+    const raw = @field(Owner.max_len, name);
+    if (raw < 0 or raw > std.math.maxInt(Len)) {
         @compileError(@typeName(Owner) ++ "." ++ name ++ ": bound too big");
     }
-    return max;
+    return @intCast(raw);
 }

@@ -34,6 +34,8 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
         wire: Transport,
         inbox: link.Inbox,
         caps: u32,
+        /// True once `greet` has successfully sent our hello frame.
+        greeted: bool = false,
         /// The server's capabilities, once its hello has been accepted.
         peer_caps: ?u32 = null,
         pending: Pending(capacity) = .{},
@@ -45,7 +47,9 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
 
         /// Open the session. The server's answer arrives through `poll`.
         pub fn greet(self: *Self, tx: []u8) Error!void {
+            if (self.greeted or self.peer_caps != null) return error.Unexpected;
             try link.post(self.wire, envelope.Hello, Kind.hello, .{ .caps = self.caps }, tx);
+            self.greeted = true;
         }
 
         /// Send a request whose arguments are the message `args`.
@@ -92,7 +96,7 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
             const got = try self.inbox.next(self.wire) orelse return null;
             switch (got.kind) {
                 Kind.hello => {
-                    if (self.peer_caps != null) return error.Unexpected;
+                    if (!self.greeted or self.peer_caps != null) return error.Unexpected;
                     const caps = try link.admit(self.wire, got.payload, tx);
                     self.peer_caps = caps;
                     return .{ .ready = caps };

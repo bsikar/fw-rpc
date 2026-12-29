@@ -213,3 +213,190 @@ test "zero max_len slice accepts empty slice and rejects non-empty on encode and
     const over = prefix(1) ++ [_]u8{'a'};
     try testing.expectError(error.Oversize, codec.decode(ZeroSlice, &over));
 }
+
+test "signed-tag enums and signed-tag unions round-trip canonically and reject invalid tags" {
+    const Signed8 = enum(i8) { neg_min = -128, neg_one = -1, zero = 0, pos = 42 };
+    const Signed16 = enum(i16) { low = -32768, mid = -7, high = 1024 };
+    const Signed32 = enum(i32) { min = std.math.minInt(i32), max = std.math.maxInt(i32) };
+    const Signed64 = enum(i64) { neg = -0x0102_0304_0506_0708, pos = 0x1122_3344_5566_7788 };
+    const SignedEnums = struct { a: Signed8, b: Signed16, c: Signed32, d: Signed64 };
+
+    const sample: SignedEnums = .{ .a = .neg_min, .b = .mid, .c = .min, .d = .neg };
+    var buf: [codec.maxSize(SignedEnums)]u8 = undefined;
+    const wire = try codec.encode(SignedEnums, sample, &buf);
+    try testing.expectEqualDeep(sample, try codec.decode(SignedEnums, wire));
+
+    // Reject an unnamed negative i8 tag (-2 = 0xFE).
+    var bad = buf;
+    bad[0] = 0xFE;
+    try testing.expectError(error.BadTag, codec.decode(SignedEnums, bad[0..wire.len]));
+
+    // Signed-tag union with negative and positive variants.
+    const UTag = enum(i16) { empty = -10, num = -1, bytes = 7 };
+    const UBody = union(UTag) {
+        empty: void,
+        num: i32,
+        bytes: []const u8,
+        pub const max_len = .{ .bytes = 12 };
+    };
+    const UMsg = struct { u: UBody };
+
+    const variants = [_]UMsg{
+        .{ .u = .empty },
+        .{ .u = .{ .num = std.math.minInt(i32) } },
+        .{ .u = .{ .bytes = "signed!" } },
+    };
+    for (variants) |v| {
+        var ubuf: [codec.maxSize(UMsg)]u8 = undefined;
+        const uwire = try codec.encode(UMsg, v, &ubuf);
+        try testing.expectEqualDeep(v, try codec.decode(UMsg, uwire));
+        for (0..uwire.len) |cut| {
+            try testing.expectError(error.Truncated, codec.decode(UMsg, uwire[0..cut]));
+        }
+    }
+    // Tag 0 is unnamed in UTag -> BadTag.
+    try testing.expectError(error.BadTag, codec.decode(UMsg, &.{ 0, 0 }));
+    // Tag -2 (0xFE, 0xFF) is unnamed in UTag -> BadTag.
+    try testing.expectError(error.BadTag, codec.decode(UMsg, &.{ 0xFE, 0xFF }));
+}
+
+test "deeply nested unions and multi-slice structs enforce bounds and leave output untouched on error" {
+    const LeafTag = enum(u8) { none = 0, data = 5 };
+    const Leaf = union(LeafTag) {
+        none: void,
+        data: []const u8,
+        pub const max_len = .{ .data = 6 };
+    };
+    const MidTag = enum(u16) { leaf = 0x0102, raw = 0x0304 };
+    const Mid = union(MidTag) { leaf: Leaf, raw: u64 };
+    const TopTag = enum(u32) { empty = 0, mid = 0xCAFE_BABE };
+    const Top = union(TopTag) { empty: void, mid: Mid };
+    const Deep = struct {
+        head: []const u8,
+        top: Top,
+        tail: []const u8,
+        pub const max_len = .{ .head = 4, .tail = 4 };
+    };
+
+    const valid: Deep = .{
+        .head = "abcd",
+        .top = .{ .mid = .{ .leaf = .{ .data = "123456" } } },
+        .tail = "wxyz",
+    };
+    var out: [codec.maxSize(Deep)]u8 = @splat(0x5A);
+    const wire = try codec.encode(Deep, valid, &out);
+    try testing.expectEqualDeep(valid, try codec.decode(Deep, wire));
+
+    // Every strict prefix is Truncated; one extra byte is Trailing.
+    for (0..wire.len) |cut| {
+        try testing.expectError(error.Truncated, codec.decode(Deep, wire[0..cut]));
+    }
+    var with_extra: [codec.maxSize(Deep) + 1]u8 = @splat(0);
+    @memcpy(with_extra[0..wire.len], wire);
+    try testing.expectError(error.Trailing, codec.decode(Deep, with_extra[0 .. wire.len + 1]));
+
+    // Second slice oversize leaves output canary untouched.
+    var canary: [codec.maxSize(Deep)]u8 = @splat(0xA5);
+    const bad_tail: Deep = .{ .head = "ok", .top = .empty, .tail = "12345" };
+    try testing.expectError(error.Oversize, codec.encode(Deep, bad_tail, &canary));
+    for (canary) |b| try testing.expectEqual(@as(u8, 0xA5), b);
+
+    // Leaf slice oversize leaves output canary untouched.
+    const bad_leaf: Deep = .{
+        .head = "ok",
+        .top = .{ .mid = .{ .leaf = .{ .data = "1234567" } } },
+        .tail = "ok",
+    };
+    try testing.expectError(error.Oversize, codec.encode(Deep, bad_leaf, &canary));
+    for (canary) |b| try testing.expectEqual(@as(u8, 0xA5), b);
+
+    // Corrupting top, mid, or leaf tags each yields BadTag.
+    var bad_top = out;
+    bad_top[4 + 4] ^= 0x01;
+    try testing.expectError(error.BadTag, codec.decode(Deep, bad_top[0..wire.len]));
+    var bad_mid = out;
+    bad_mid[4 + 4 + 4] ^= 0x01;
+    try testing.expectError(error.BadTag, codec.decode(Deep, bad_mid[0..wire.len]));
+    var bad_leaf_tag = out;
+    bad_leaf_tag[4 + 4 + 4 + 2] ^= 0x01;
+    try testing.expectError(error.BadTag, codec.decode(Deep, bad_leaf_tag[0..wire.len]));
+}
+
+test "adversarial PRNG: codec round-trip, canary preservation, and canonical mutation invariant" {
+    const Tag = enum(i8) { none = -1, num = 0, blob = 9 };
+    const Choice = union(Tag) {
+        none: void,
+        num: i64,
+        blob: []const u8,
+        pub const max_len = .{ .blob = 16 };
+    };
+    const FuzzMsg = struct {
+        a: u8,
+        b: i16,
+        c: u32,
+        choice: Choice,
+        extra: []const u8,
+        pub const max_len = .{ .extra = 12 };
+    };
+
+    var prng = std.Random.DefaultPrng.init(0xC0DE_C0DE_5EED_0001);
+    const rand = prng.random();
+    var blob_backing: [16]u8 = undefined;
+    var extra_backing: [12]u8 = undefined;
+    var enc_buf: [codec.maxSize(FuzzMsg)]u8 = undefined;
+    var reenc_buf: [codec.maxSize(FuzzMsg)]u8 = undefined;
+    var mut_buf: [codec.maxSize(FuzzMsg) + 8]u8 = undefined;
+
+    for (0..4_000) |_| {
+        const extra_len = rand.uintAtMost(usize, extra_backing.len);
+        rand.bytes(extra_backing[0..extra_len]);
+        const choice: Choice = switch (rand.uintLessThan(u8, 3)) {
+            0 => .none,
+            1 => .{ .num = rand.int(i64) },
+            else => blk: {
+                const blen = rand.uintAtMost(usize, blob_backing.len);
+                rand.bytes(blob_backing[0..blen]);
+                break :blk .{ .blob = blob_backing[0..blen] };
+            },
+        };
+        const msg: FuzzMsg = .{
+            .a = rand.int(u8),
+            .b = rand.int(i16),
+            .c = rand.int(u32),
+            .choice = choice,
+            .extra = extra_backing[0..extra_len],
+        };
+
+        const wire = try codec.encode(FuzzMsg, msg, &enc_buf);
+        try testing.expectEqual(wire.len, try codec.size(FuzzMsg, msg));
+        try testing.expectEqualDeep(msg, try codec.decode(FuzzMsg, wire));
+
+        // Undersized output buffer fails with NoSpace and preserves canary bytes.
+        const short_len = rand.uintLessThan(usize, wire.len);
+        var canary: [codec.maxSize(FuzzMsg)]u8 = @splat(0x7E);
+        try testing.expectError(error.NoSpace, codec.encode(FuzzMsg, msg, canary[0..short_len]));
+        for (canary) |byte| try testing.expectEqual(@as(u8, 0x7E), byte);
+
+        // Mutated wire bytes must either fail cleanly or decode & re-encode identically.
+        @memcpy(mut_buf[0..wire.len], wire);
+        var mut_len = wire.len;
+        switch (rand.uintLessThan(u8, 4)) {
+            0 => mut_len = rand.uintAtMost(usize, mut_len),
+            1 => mut_buf[rand.uintLessThan(usize, mut_len)] ^= @as(u8, 1) << rand.int(u3),
+            2 => mut_buf[rand.uintLessThan(usize, mut_len)] = rand.int(u8),
+            else => {
+                const add = rand.intRangeAtMost(usize, 1, 8);
+                rand.bytes(mut_buf[mut_len..][0..add]);
+                mut_len += add;
+            },
+        }
+        if (codec.decode(FuzzMsg, mut_buf[0..mut_len])) |decoded| {
+            const again = try codec.encode(FuzzMsg, decoded, &reenc_buf);
+            try testing.expectEqualSlices(u8, mut_buf[0..mut_len], again);
+        } else |err| {
+            try testing.expect(
+                err == error.Truncated or err == error.Oversize or err == error.BadTag or err == error.Trailing,
+            );
+        }
+    }
+}

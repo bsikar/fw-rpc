@@ -39,6 +39,11 @@ pub const Code = enum(u16) {
     _,
 
     pub const first_app: u16 = 0x0100;
+
+    /// Zero is reserved and never a valid refusal code on the wire.
+    pub fn isValid(self: Code) bool {
+        return @backingInt(self) != 0;
+    }
 };
 
 /// The first frame each side sends.
@@ -73,6 +78,13 @@ pub const ResultTag = enum(u8) { ok = 0, err = 1 };
 /// `args`, `ok` and `payload` are a message already encoded by `codec`; the
 /// envelope carries it as bytes and does not look inside.
 pub fn Envelope(comptime max_body: usize) type {
+    const max_request_overhead = @sizeOf(u32) + @sizeOf(u16) + @sizeOf(codec.Len);
+    const max_frame_overhead = frame.Header.bytes + max_request_overhead;
+    if (max_body > std.math.maxInt(u32) - max_request_overhead or
+        max_body > std.math.maxInt(usize) - max_frame_overhead)
+    {
+        @compileError("Envelope max_body overflows wire frame length");
+    }
     return struct {
         pub const Request = struct {
             id: u32,
