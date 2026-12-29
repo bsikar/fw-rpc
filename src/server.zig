@@ -10,6 +10,7 @@
 const std = @import("std");
 const codec = @import("codec.zig");
 const envelope = @import("envelope.zig");
+const frame = @import("frame.zig");
 const link = @import("link.zig");
 const Transport = @import("transport.zig").Transport;
 const Kind = envelope.Kind;
@@ -34,6 +35,7 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
     return struct {
         const Self = @This();
         pub const Env = envelope.Envelope(max_body);
+        const max_response_frame = frame.maxSize(Env.Response);
 
         wire: Transport,
         inbox: link.Inbox,
@@ -41,6 +43,11 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
         caps: u32,
         /// The client's capabilities, once its hello has been accepted.
         peer_caps: ?u32 = null,
+        /// Zero-heap retry slot holding one post-side-effect response frame across
+        /// transient `LinkFull`/`NoSpace` failures so replies are neither dropped
+        /// nor re-executed.
+        staged_tx: [max_response_frame]u8 = undefined,
+        staged_len: usize = 0,
 
         /// `rx` holds frames as they arrive and must outlive the server.
         pub fn init(wire: Transport, rx: []u8, context: *Context, caps: u32) Self {
@@ -49,13 +56,21 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
 
         /// Take one frame off the transport and deal with it.
         pub fn poll(self: *Self, tx: []u8) Error!Step {
+            if (self.staged_len != 0) {
+                try self.wire.send(self.staged_tx[0..self.staged_len]);
+                self.staged_len = 0;
+                return .answered;
+            }
             const got = try self.inbox.next(self.wire) orelse return .idle;
             switch (got.kind) {
                 Kind.hello => {
                     if (self.peer_caps != null) return error.Unexpected;
                     const caps = try link.admit(self.wire, got.payload, tx);
                     const hello: envelope.Hello = .{ .caps = self.caps };
-                    try link.post(self.wire, envelope.Hello, Kind.hello, hello, tx);
+                    link.post(self.wire, envelope.Hello, Kind.hello, hello, tx) catch |err| {
+                        if (err == error.LinkFull or err == error.NoSpace) self.inbox.unread();
+                        return err;
+                    };
                     self.peer_caps = caps;
                     return .greeted;
                 },
@@ -77,20 +92,27 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
             tx: []u8,
         ) Error!void {
             if (self.peer_caps == null) return error.NotReady;
+            if (self.staged_len != 0) {
+                try self.wire.send(self.staged_tx[0..self.staged_len]);
+                self.staged_len = 0;
+            }
             try self.wire.send(try Env.frameEvent(topic, T, payload, tx));
         }
 
         fn serve(self: *Self, payload: []const u8, tx: []u8) Error!void {
             if (self.peer_caps == null) {
                 const fault: envelope.Fault = .{ .code = .not_ready };
-                try link.post(self.wire, envelope.Fault, Kind.fault, fault, tx);
+                link.post(self.wire, envelope.Fault, Kind.fault, fault, tx) catch |send_err| switch (send_err) {
+                    error.LinkDown, error.BadMessage => return send_err,
+                    else => {},
+                };
                 return error.NotReady;
             }
             const request = try codec.decode(Env.Request, payload);
             inline for (routes) |route| {
                 if (request.method == route[0]) return self.run(route[1], request, tx);
             }
-            return self.respond(request.id, .{ .err = .unknown_method }, tx);
+            return self.respondPreSideEffect(request.id, .{ .err = .unknown_method }, tx);
         }
 
         fn run(self: *Self, comptime handler: anytype, request: Env.Request, tx: []u8) Error!void {
@@ -101,23 +123,60 @@ pub fn Server(comptime Context: type, comptime max_body: usize, comptime routes:
             const Reply = @FieldType(Ret, "ok");
 
             const args = codec.decode(Args, request.args) catch
-                return self.respond(request.id, .{ .err = .bad_args }, tx);
+                return self.respondPreSideEffect(request.id, .{ .err = .bad_args }, tx);
             const reply = switch (handler(self.context, args)) {
                 .ok => |reply| reply,
-                .err => |code| return self.respond(request.id, .{ .err = code }, tx),
+                .err => |code| {
+                    const safe_code: envelope.Code = if (code.isValid()) code else .failed;
+                    return self.respondPostSideEffect(request.id, .{ .err = safe_code }, tx);
+                },
             };
             // A reply that breaks its own bounds is the handler's failure, and
             // the caller is told so rather than left waiting.
             const encoded = Env.frameResponseOk(request.id, Reply, reply, tx) catch |err| switch (err) {
-                error.Oversize => return self.respond(request.id, .{ .err = .failed }, tx),
+                error.Oversize => return self.respondPostSideEffect(request.id, .{ .err = .failed }, tx),
+                error.NoSpace => {
+                    const staged = Env.frameResponseOk(request.id, Reply, reply, &self.staged_tx) catch |stage_err| switch (stage_err) {
+                        error.Oversize => return self.respondPostSideEffect(request.id, .{ .err = .failed }, tx),
+                        else => return stage_err,
+                    };
+                    self.staged_len = staged.len;
+                    return error.NoSpace;
+                },
                 else => return err,
             };
-            try self.wire.send(encoded);
+            try self.sendOrStage(encoded);
         }
 
-        fn respond(self: *Self, id: u32, result: Env.Result, tx: []u8) Error!void {
+        fn respondPreSideEffect(self: *Self, id: u32, result: Env.Result, tx: []u8) Error!void {
             const response: Env.Response = .{ .id = id, .result = result };
-            try link.post(self.wire, Env.Response, Kind.response, response, tx);
+            link.post(self.wire, Env.Response, Kind.response, response, tx) catch |err| {
+                if (err == error.LinkFull or err == error.NoSpace) self.inbox.unread();
+                return err;
+            };
+        }
+
+        fn respondPostSideEffect(self: *Self, id: u32, result: Env.Result, tx: []u8) Error!void {
+            const response: Env.Response = .{ .id = id, .result = result };
+            const encoded = frame.encode(Env.Response, Kind.response, response, tx) catch |err| switch (err) {
+                error.NoSpace => {
+                    const staged = try frame.encode(Env.Response, Kind.response, response, &self.staged_tx);
+                    self.staged_len = staged.len;
+                    return error.NoSpace;
+                },
+                else => return err,
+            };
+            try self.sendOrStage(encoded);
+        }
+
+        fn sendOrStage(self: *Self, encoded: []const u8) Error!void {
+            self.wire.send(encoded) catch |err| {
+                if (err == error.LinkFull and encoded.len <= self.staged_tx.len) {
+                    @memcpy(self.staged_tx[0..encoded.len], encoded);
+                    self.staged_len = encoded.len;
+                }
+                return err;
+            };
         }
     };
 }

@@ -48,7 +48,10 @@ pub fn admit(link: Transport, payload: []const u8, tx: []u8) Error!u32 {
             error.BadMagic => .bad_magic,
             error.VersionMismatch => .version_mismatch,
         };
-        try post(link, envelope.Fault, Kind.fault, .{ .code = code }, tx);
+        post(link, envelope.Fault, Kind.fault, .{ .code = code }, tx) catch |send_err| switch (send_err) {
+            error.LinkDown, error.BadMessage => return send_err,
+            else => {},
+        };
         return err;
     };
     return hello.caps;
@@ -81,22 +84,32 @@ pub const Inbox = struct {
     /// read past a frame that was never taken in.
     pub fn next(self: *Inbox, from: Transport) Error!?frame.Frame {
         if (self.used > self.have or self.have > self.buf.len) return error.BadMessage;
-        std.mem.copyForwards(u8, self.buf, self.buf[self.used..self.have]);
-        self.have -= self.used;
-        self.used = 0;
+        if (self.used != 0) {
+            std.mem.copyForwards(u8, self.buf, self.buf[self.used..self.have]);
+            self.have -= self.used;
+            self.used = 0;
+        }
 
         if (self.buf.len < frame.Header.bytes) return error.NoSpace;
         const room = self.buf.len - frame.Header.bytes;
         if (try self.take(room)) |got| return got;
 
-        if (from.poll() != 0) {
+        while (from.poll() != 0 and self.have < self.buf.len) {
             const avail = self.buf.len - self.have;
             const got_len = try from.receive(self.buf[self.have..]);
+            if (got_len == 0) break;
             if (got_len > avail) return error.BadMessage;
             self.have += got_len;
-            return self.take(room);
+            if (try self.take(room)) |got| return got;
         }
         return null;
+    }
+
+    /// Put the frame returned by the most recent `next()` call back at the front
+    /// of the buffer so the next `next()` returns it again without touching the
+    /// transport.
+    pub fn unread(self: *Inbox) void {
+        self.used = 0;
     }
 
     fn take(self: *Inbox, room: usize) Error!?frame.Frame {

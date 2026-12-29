@@ -85,9 +85,10 @@ test "writing: the data, a barrier, the head, and then the doorbell" {
     try loop.init();
     try loop.link.transport().send("abc");
 
-    // The data was in place when the barrier ran, and the head was not yet
-    // moved; by the time the doorbell rang, it was.
+    // Acquire barrier after loading indices, release barrier once data is in
+    // place with head still unmoved, and doorbell after head advances.
     try testing.expectEqualSlices(Entry, &.{
+        .{ .kind = .barrier, .head = 0, .tail = 0 },
         .{ .kind = .barrier, .head = 0, .tail = 0 },
         .{ .kind = .notify, .head = 3, .tail = 0 },
     }, loop.signal.entries());

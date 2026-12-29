@@ -251,6 +251,9 @@ test "the refusal is a fault frame naming the version the server speaks" {
 test "a client refuses a server of another version, and the server hears why" {
     var rig: Rig = undefined;
     rig.init();
+    try rig.client.greet(&rig.tx);
+    var drain: [Env.max_frame]u8 = undefined;
+    _ = try rig.loop.b().receive(&drain);
     try rig.toClient(rpc.Hello, rpc.Kind.hello, version_two);
     try testing.expectError(error.VersionMismatch, rig.client.poll(&rig.tx));
     try testing.expectEqual(null, rig.client.peer_caps);

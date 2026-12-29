@@ -12,6 +12,7 @@
 //! made, and what stands between them, belongs to `ring_transport.zig`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 
 /// Where everything is. On the wire between two cores, so pinned.
 pub const Layout = struct {
@@ -62,10 +63,27 @@ pub const Ring = struct {
     /// Write a fresh header: an empty ring of this memory's capacity. One
     /// core does this, with the other stopped, before either uses the ring.
     pub fn writeHeader(self: Ring) void {
-        @memset(self.mem[0..Layout.header_bytes], 0);
+        // Zero every header word via volatile aligned stores so magic is
+        // cleared first and head/tail/padding zeroes cannot reorder past the
+        // final magic publish.
+        var off: usize = 0;
+        while (off < Layout.header_bytes) : (off += @sizeOf(u32)) {
+            self.word(off).* = 0;
+        }
         self.word(Layout.At.capacity).* = std.mem.nativeToLittle(u32, self.capacity());
         self.word(Layout.At.version).* = std.mem.nativeToLittle(u32, Layout.version);
+        headerBarrier();
         self.word(Layout.At.magic).* = std.mem.nativeToLittle(u32, Layout.magic);
+    }
+
+    inline fn headerBarrier() void {
+        switch (builtin.cpu.arch) {
+            .thumb, .thumbeb, .arm, .armeb => asm volatile ("dmb sy" ::: .{ .memory = true }),
+            .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
+            .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+            .riscv32, .riscv64 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
+            else => asm volatile ("" ::: .{ .memory = true }),
+        }
     }
 
     /// Data bytes in the ring. One of them is never used.

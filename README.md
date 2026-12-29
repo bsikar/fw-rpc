@@ -83,6 +83,11 @@ followed by `length` canonical payload bytes (no padding):
 - Decoded slices borrow directly from the input buffer (zero copy).
 - Refusals: `NoSpace`, `Oversize` (checked from header length alone),
   `Truncated`, `BadTag`, `Trailing`. Failed encodes leave output untouched.
+- **No CRC / reliable-carrier assumption:** Frames carry only `length` and
+  `kind` with no built-in checksum or retransmission. `fw_rpc` assumes an
+  ordered, reliable, integrity-checked carrier (shared SRAM, RTOS queues,
+  TCP/WebSocket, USB bulk); lossy or noisy links (e.g. raw UART/RF) must wrap
+  frames in their own link-layer framing and CRC.
 
 ## Envelope Kinds & Handshake (`rpc.Kind`, `rpc.Code`)
 

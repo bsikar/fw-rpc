@@ -194,29 +194,53 @@ pub inline fn memoryBarrier() void {
     }
 }
 
+/// Full data synchronization barrier (`dsb sy` on Arm/AArch64) so shared-SRAM
+/// stores complete before peripheral MMIO writes (such as IPC doorbells) or
+/// MPU register selection takes effect.
+pub inline fn dataSyncBarrier() void {
+    switch (builtin.cpu.arch) {
+        .thumb, .thumbeb, .arm, .armeb => asm volatile ("dsb sy" ::: .{ .memory = true }),
+        .aarch64, .aarch64_be => asm volatile ("dsb sy" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .riscv32, .riscv64 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
+        else => memoryBarrier(),
+    }
+}
+
+/// Instruction synchronization barrier (`isb` on Arm/AArch64) after system
+/// control register updates such as `MPU_RNR`.
+pub inline fn instructionBarrier() void {
+    switch (builtin.cpu.arch) {
+        .thumb, .thumbeb, .arm, .armeb => asm volatile ("isb" ::: .{ .memory = true }),
+        .aarch64, .aarch64_be => asm volatile ("isb" ::: .{ .memory = true }),
+        else => asm volatile ("" ::: .{ .memory = true }),
+    }
+}
+
 /// Outbound IPC FIFO channel for `(core, pair)` (CPU0 -> ch2/ch3, CPU1 -> ch0/ch1).
-pub fn sendChannel(core: Core, pair: Pair) u8 {
+pub fn sendChannel(core: Core, pair: Pair) u2 {
     return switch (core) {
-        .cpu0 => 2 + @as(u8, @backingInt(pair)),
-        .cpu1 => @as(u8, @backingInt(pair)),
+        .cpu0 => 2 + @as(u2, @backingInt(pair)),
+        .cpu1 => @as(u2, @backingInt(pair)),
     };
 }
 
 /// Inbound IPC FIFO channel for `(core, pair)` (CPU0 <- ch0/ch1, CPU1 <- ch2/ch3).
-pub fn recvChannel(core: Core, pair: Pair) u8 {
+pub fn recvChannel(core: Core, pair: Pair) u2 {
     return switch (core) {
-        .cpu0 => @as(u8, @backingInt(pair)),
-        .cpu1 => 2 + @as(u8, @backingInt(pair)),
+        .cpu0 => @as(u2, @backingInt(pair)),
+        .cpu1 => 2 + @as(u2, @backingInt(pair)),
     };
 }
 
 /// MMIO address of one channel's register inside the IPC peripheral window.
-pub fn channelRegAddr(ipc_base: usize, channel: u8, reg_offset: usize) usize {
+pub fn channelRegAddr(ipc_base: usize, channel: u2, reg_offset: usize) usize {
     return ipc_base + ChannelGeom.first_offset + (@as(usize, channel) * ChannelGeom.stride) + reg_offset;
 }
 
 /// Check that `[addr, addr + len)` is 4-byte aligned and fits inside `window`.
 pub fn validateSharedWindowIn(window: Window, addr: usize, len: usize) MpuError!void {
+    if (addr == 0) return error.OutsideSharedSram;
     if ((addr & 3) != 0) return error.UnalignedAddress;
     if (len < Layout.header_bytes + Layout.min_capacity) return error.WindowTooSmall;
     const end = std.math.add(usize, addr, len) catch return error.OutsideSharedSram;
@@ -272,7 +296,11 @@ pub fn verifyNonCacheableMpuIn(bus: Bus, window: Window, addr: usize, len: usize
     const mair0 = bus.read32(MpuAddr.mair0);
     const mair1 = bus.read32(MpuAddr.mair1);
     const saved_rnr = bus.read32(MpuAddr.rnr);
-    defer bus.write32(MpuAddr.rnr, saved_rnr);
+    defer {
+        bus.write32(MpuAddr.rnr, saved_rnr);
+        dataSyncBarrier();
+        instructionBarrier();
+    }
 
     var matched_rbar: u32 = 0;
     var matched_rlar: u32 = 0;
@@ -281,6 +309,8 @@ pub fn verifyNonCacheableMpuIn(bus: Bus, window: Window, addr: usize, len: usize
     var idx: u32 = 0;
     while (idx < dregion) : (idx += 1) {
         bus.write32(MpuAddr.rnr, idx);
+        dataSyncBarrier();
+        instructionBarrier();
         const rbar = bus.read32(MpuAddr.rbar);
         const rlar = bus.read32(MpuAddr.rlar);
         if ((rlar & 1) == 0) continue;
@@ -300,6 +330,10 @@ pub fn verifyNonCacheableMpuIn(bus: Bus, window: Window, addr: usize, len: usize
     }
 
     if (match_count != 1) return error.CacheableOrUnmapped;
+
+    // Armv8-M RBAR.SH[4:3] (bits 4:3): 0b01 is UNPREDICTABLE/reserved.
+    const sh = (matched_rbar >> 3) & 0x3;
+    if (sh == 0b01) return error.CacheableOrUnmapped;
 
     // Armv8-M RBAR.AP[2:1] (bits 2:1): 0b00=RW priv, 0b01=RW all,
     // 0b10=RO priv, 0b11=RO all.
@@ -329,8 +363,8 @@ fn mairByte(mair0: u32, mair1: u32, attr_idx: u5) u8 {
 pub const IpcSignal = struct {
     bus: Bus,
     ipc_base: usize = base_addr,
-    tx_channel: u8,
-    rx_channel: u8,
+    tx_channel: u2,
+    rx_channel: u2,
     doorbell_word: u32 = 1,
     doorbells_sent: u32 = 0,
     doorbells_coalesced: u32 = 0,
@@ -402,6 +436,9 @@ pub const IpcSignal = struct {
 
     fn notifyCb(ctx: *anyopaque) void {
         const self = from(ctx);
+        // Ensure prior SRAM head publication has drained before ringing the
+        // Device MMIO IPC doorbell so the peer cannot wake on stale head.
+        dataSyncBarrier();
         const sta_addr = channelRegAddr(self.ipc_base, self.tx_channel, ChannelReg.sta);
         const txd_addr = channelRegAddr(self.ipc_base, self.tx_channel, ChannelReg.txd);
         const clr_addr = channelRegAddr(self.ipc_base, self.tx_channel, ChannelReg.clr);
@@ -570,7 +607,7 @@ const ipc_unit_tests = struct {
             if (addr == ipc.MpuAddr.mair1) return self.mpu_mair1;
 
             for (0..ipc.ChannelGeom.count) |ch| {
-                const c: u8 = @intCast(ch);
+                const c: u2 = @intCast(ch);
                 if (addr == ipc.channelRegAddr(ipc.base_addr, c, ipc.ChannelReg.sta)) return self.channels[ch].sta();
                 if (addr == ipc.channelRegAddr(ipc.base_addr, c, ipc.ChannelReg.rxd)) return self.channels[ch].readRxd();
             }
@@ -592,7 +629,7 @@ const ipc_unit_tests = struct {
                 return;
             }
             for (0..ipc.ChannelGeom.count) |ch| {
-                const c: u8 = @intCast(ch);
+                const c: u2 = @intCast(ch);
                 if (addr == ipc.channelRegAddr(ipc.base_addr, c, ipc.ChannelReg.txd)) {
                     self.channels[ch].writeTxd(value);
                     return;
@@ -607,8 +644,8 @@ const ipc_unit_tests = struct {
 
     const BarrierTrace = struct {
         mem: []const u8,
-        heads: [8]u32 = undefined,
-        tails: [8]u32 = undefined,
+        heads: [16]u32 = undefined,
+        tails: [16]u32 = undefined,
         count: usize = 0,
 
         fn hook(ctx: ?*anyopaque) void {
@@ -623,15 +660,15 @@ const ipc_unit_tests = struct {
     };
 
     test "core and pair routing matches RA8D2 IPC0/IPC1 channel convention" {
-        try testing.expectEqual(@as(u8, 2), ipc.sendChannel(.cpu0, .pair0));
-        try testing.expectEqual(@as(u8, 0), ipc.recvChannel(.cpu0, .pair0));
-        try testing.expectEqual(@as(u8, 3), ipc.sendChannel(.cpu0, .pair1));
-        try testing.expectEqual(@as(u8, 1), ipc.recvChannel(.cpu0, .pair1));
+        try testing.expectEqual(@as(u2, 2), ipc.sendChannel(.cpu0, .pair0));
+        try testing.expectEqual(@as(u2, 0), ipc.recvChannel(.cpu0, .pair0));
+        try testing.expectEqual(@as(u2, 3), ipc.sendChannel(.cpu0, .pair1));
+        try testing.expectEqual(@as(u2, 1), ipc.recvChannel(.cpu0, .pair1));
 
-        try testing.expectEqual(@as(u8, 0), ipc.sendChannel(.cpu1, .pair0));
-        try testing.expectEqual(@as(u8, 2), ipc.recvChannel(.cpu1, .pair0));
-        try testing.expectEqual(@as(u8, 1), ipc.sendChannel(.cpu1, .pair1));
-        try testing.expectEqual(@as(u8, 3), ipc.recvChannel(.cpu1, .pair1));
+        try testing.expectEqual(@as(u2, 0), ipc.sendChannel(.cpu1, .pair0));
+        try testing.expectEqual(@as(u2, 2), ipc.recvChannel(.cpu1, .pair0));
+        try testing.expectEqual(@as(u2, 1), ipc.sendChannel(.cpu1, .pair1));
+        try testing.expectEqual(@as(u2, 3), ipc.recvChannel(.cpu1, .pair1));
 
         try testing.expectEqual(@as(usize, 0x4002_00C0), ipc.channelRegAddr(ipc.base_addr, 0, ipc.ChannelReg.sta));
         try testing.expectEqual(@as(usize, 0x4002_0108), ipc.channelRegAddr(ipc.base_addr, 2, ipc.ChannelReg.txd));
@@ -660,10 +697,12 @@ const ipc_unit_tests = struct {
         try testing.expectEqual(@as(u32, 4), hw.channels[2].count);
         try testing.expect(!hw.channels[2].ferr);
 
-        // Every barrier fired before head moved to its new value on the first write.
-        try testing.expectEqual(@as(usize, 6), trace.count);
+        // Acquire + release barriers both fire before head advances on each write.
+        try testing.expectEqual(@as(usize, 12), trace.count);
         try testing.expectEqual(@as(u32, 0), trace.heads[0]);
-        try testing.expectEqual(@as(u32, 2), trace.heads[1]);
+        try testing.expectEqual(@as(u32, 0), trace.heads[1]);
+        try testing.expectEqual(@as(u32, 2), trace.heads[2]);
+        try testing.expectEqual(@as(u32, 2), trace.heads[3]);
 
         // Peer side drains channel 2 and reads all 12 ring bytes intact.
         const peer_sig = ipc.IpcSignal.init(.cpu1, .pair0, hw.bus());
