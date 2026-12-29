@@ -224,3 +224,113 @@ test "zero-length queue send is a clean no-op when healthy and fails when broken
     try wire.send("ab");
     try testing.expectEqual(@as(usize, 1), end.out.queue().waiting());
 }
+
+test "QueueTransport.init rejects MessageTooBig and accepts exact u16 room boundaries" {
+    const DummyQueue = struct {
+        fn make(msg_bytes: usize) rpc.Queue {
+            return .{
+                .ctx = @ptrFromInt(8),
+                .vtable = &.{
+                    .send = send,
+                    .receive = receive,
+                    .waiting = waiting,
+                    .free = free,
+                },
+                .message_bytes = msg_bytes,
+            };
+        }
+        fn send(_: *anyopaque, _: []const u8) rpc.Queue.Error!void {}
+        fn receive(_: *anyopaque, _: []u8) rpc.Queue.Error!bool {
+            return false;
+        }
+        fn waiting(_: *anyopaque) usize {
+            return 0;
+        }
+        fn free(_: *anyopaque) usize {
+            return 0;
+        }
+    };
+
+    var tiny_buf: [8]u8 = undefined;
+    try testing.expectError(error.MessageTooSmall, rpc.QueueTransport.init(DummyQueue.make(0), DummyQueue.make(4), &tiny_buf, &tiny_buf));
+    try testing.expectError(error.MessageTooSmall, rpc.QueueTransport.init(DummyQueue.make(1), DummyQueue.make(4), &tiny_buf, &tiny_buf));
+    try testing.expectError(error.MessageTooSmall, rpc.QueueTransport.init(DummyQueue.make(4), DummyQueue.make(2), &tiny_buf, &tiny_buf));
+
+    const max_valid = @sizeOf(u16) + std.math.maxInt(u16);
+    var big_tx: [max_valid]u8 = undefined;
+    var big_rx: [max_valid]u8 = undefined;
+    try testing.expectError(
+        error.MessageTooBig,
+        rpc.QueueTransport.init(DummyQueue.make(max_valid + 1), DummyQueue.make(4), &big_tx, &tiny_buf),
+    );
+    try testing.expectError(
+        error.MessageTooBig,
+        rpc.QueueTransport.init(DummyQueue.make(4), DummyQueue.make(max_valid + 1), &tiny_buf, &big_rx),
+    );
+    _ = try rpc.QueueTransport.init(DummyQueue.make(max_valid), DummyQueue.make(3), &big_tx, &tiny_buf);
+}
+
+test "zero-length receive returns 0 when healthy and surfaces sticky error when broken" {
+    var end: End = .{};
+    try end.init();
+    const wire = end.link.transport();
+
+    var empty: [0]u8 = .{};
+    try testing.expectEqual(@as(usize, 0), try wire.receive(&empty));
+
+    // Corrupt stream via bad message, then verify zero-length receive still reports BadMessage.
+    try end.in.inject(&.{ 0, 0, 0, 0, 0, 0 });
+    var scratch: [4]u8 = undefined;
+    try testing.expectError(error.BadMessage, wire.receive(&scratch));
+    try testing.expectError(error.BadMessage, wire.receive(&empty));
+}
+
+test "QueueTransport guards corrupted cursor invariants and saturating poll overflow" {
+    var end: End = .{};
+    try end.init();
+    const wire = end.link.transport();
+
+    // Corrupt internal cursor (at > end) -> poll nonzero, receive sticks BadMessage.
+    end.link.at = 5;
+    end.link.end = 2;
+    try testing.expect(wire.poll() != 0);
+    var out: [4]u8 = undefined;
+    try testing.expectError(error.BadMessage, wire.receive(&out));
+    try testing.expectError(error.BadMessage, wire.send("x"));
+
+    end.link.reset();
+    // Corrupt end > rx_message.len -> also fails closed as BadMessage.
+    end.link.end = message_bytes + 1;
+    try testing.expect(wire.poll() != 0);
+    try testing.expectError(error.BadMessage, wire.receive(&out));
+
+    // Overflowing waiting() saturates in poll() instead of panicking.
+    const MaxWaiting = struct {
+        fn queue() rpc.Queue {
+            return .{
+                .ctx = @ptrFromInt(8),
+                .vtable = &.{
+                    .send = send,
+                    .receive = receive,
+                    .waiting = waiting,
+                    .free = free,
+                },
+                .message_bytes = 6,
+            };
+        }
+        fn send(_: *anyopaque, _: []const u8) rpc.Queue.Error!void {}
+        fn receive(_: *anyopaque, _: []u8) rpc.Queue.Error!bool {
+            return false;
+        }
+        fn waiting(_: *anyopaque) usize {
+            return std.math.maxInt(usize);
+        }
+        fn free(_: *anyopaque) usize {
+            return 0;
+        }
+    };
+    var tx_buf: [6]u8 = undefined;
+    var rx_buf: [6]u8 = undefined;
+    var sat = try rpc.QueueTransport.init(MaxWaiting.queue(), MaxWaiting.queue(), &tx_buf, &rx_buf);
+    try testing.expectEqual(std.math.maxInt(usize), sat.transport().poll());
+}

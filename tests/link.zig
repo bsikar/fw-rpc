@@ -237,3 +237,113 @@ test "Inbox drains an already-buffered complete frame before reading a broken tr
     try testing.expectError(error.LinkDown, inbox.next(src.transport()));
     try testing.expectEqual(@as(usize, 2), src.receives);
 }
+
+test "Inbox.next drains chunked transport in one call and exits cleanly if receive returns zero" {
+    const ChunkSource = struct {
+        data: []const u8,
+        pos: usize = 0,
+        chunk: usize = 1,
+        stall_once: bool = false,
+        receives: usize = 0,
+
+        fn transport(self: *@This()) rpc.Transport {
+            return .{ .ctx = self, .vtable = &.{ .send = send, .receive = receive, .poll = poll } };
+        }
+        fn send(_: *anyopaque, _: []const u8) rpc.Transport.Error!void {}
+        fn receive(ctx: *anyopaque, into: []u8) rpc.Transport.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.receives += 1;
+            if (self.stall_once) {
+                self.stall_once = false;
+                return 0;
+            }
+            const rem = self.data.len - self.pos;
+            const take = @min(into.len, @min(rem, self.chunk));
+            @memcpy(into[0..take], self.data[self.pos .. self.pos + take]);
+            self.pos += take;
+            return take;
+        }
+        fn poll(ctx: *anyopaque) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.data.len - self.pos;
+        }
+    };
+
+    var encoded: [max_frame]u8 = undefined;
+    const val: Blob = .{ .addr = 0xCAFE, .data = "chunked!" };
+    const wire = try rpc.frame.encode(Blob, 7, val, &encoded);
+
+    // 1-byte chunked transport completes in a single Inbox.next() call.
+    var src: ChunkSource = .{ .data = wire, .chunk = 1 };
+    var rx: [max_frame]u8 = undefined;
+    var inbox: rpc.link.Inbox = .{ .buf = &rx };
+    const got = (try inbox.next(src.transport())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 7), got.kind);
+    try testing.expectEqualDeep(val, try rpc.codec.decode(Blob, got.payload));
+    try testing.expectEqual(wire.len, src.receives);
+
+    // Zero-byte receive despite poll() != 0 returns null without infinite looping.
+    var stalling: ChunkSource = .{ .data = wire, .chunk = 2, .stall_once = true };
+    var inbox2: rpc.link.Inbox = .{ .buf = &rx };
+    try testing.expectEqual(@as(?rpc.frame.Frame, null), try inbox2.next(stalling.transport()));
+    try testing.expectEqual(@as(usize, 1), stalling.receives);
+    const got2 = (try inbox2.next(stalling.transport())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualDeep(val, try rpc.codec.decode(Blob, got2.payload));
+}
+
+test "Inbox.unread replays the last frame without re-reading the transport" {
+    var wires: [2][64]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var out: [max_frame]u8 = undefined;
+    const val: Blob = .{ .addr = 99, .data = "replay" };
+    try rpc.link.post(loop.a(), Blob, 5, val, &out);
+
+    var rx: [max_frame]u8 = undefined;
+    var inbox: rpc.link.Inbox = .{ .buf = &rx };
+    const first = (try inbox.next(loop.b())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 5), first.kind);
+    inbox.unread();
+
+    const again = (try inbox.next(loop.b())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 5), again.kind);
+    try testing.expectEqualDeep(val, try rpc.codec.decode(Blob, again.payload));
+    try testing.expectEqual(@as(?rpc.frame.Frame, null), try inbox.next(loop.b()));
+}
+
+test "link.admit preserves BadMagic and VersionMismatch even when fault send hits NoSpace or LinkFull" {
+    var wires: [2][4]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var payload: [rpc.codec.maxSize(rpc.Hello)]u8 = undefined;
+
+    const bad_magic = try rpc.codec.encode(rpc.Hello, .{ .magic = 0, .caps = 0 }, &payload);
+    var tiny_tx: [2]u8 = undefined;
+    try testing.expectError(error.BadMagic, rpc.link.admit(loop.a(), bad_magic, &tiny_tx));
+
+    var full_tx: [rpc.frame.maxSize(rpc.Fault)]u8 = undefined;
+    const bad_ver = try rpc.codec.encode(rpc.Hello, .{ .version = rpc.Protocol.version + 1, .caps = 0 }, &payload);
+    // Outgoing loopback wire is only 4 bytes wide -> Fault send fails with LinkFull,
+    // yet admit must still report VersionMismatch instead of masking it.
+    try testing.expectError(error.VersionMismatch, rpc.link.admit(loop.a(), bad_ver, &full_tx));
+}
+
+test "Inbox delivers valid frame before sticking on an immediately following oversize header" {
+    var wires: [2][64]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var out: [max_frame]u8 = undefined;
+    const valid = try rpc.frame.encode(Blob, 3, .{ .addr = 1, .data = "ok" }, &out);
+    var over_hdr: [rpc.frame.Header.bytes]u8 = undefined;
+    (rpc.frame.Header{ .length = 999, .kind = 4 }).write(&over_hdr);
+
+    try loop.a().send(valid);
+    try loop.a().send(&over_hdr);
+    try loop.a().send("tail");
+
+    var rx: [max_frame]u8 = undefined;
+    var inbox: rpc.link.Inbox = .{ .buf = &rx };
+    const got = (try inbox.next(loop.b())) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u16, 3), got.kind);
+    try testing.expectError(error.Oversize, inbox.next(loop.b()));
+    const remaining = loop.b().poll();
+    try testing.expectError(error.Oversize, inbox.next(loop.b()));
+    try testing.expectEqual(remaining, loop.b().poll());
+}

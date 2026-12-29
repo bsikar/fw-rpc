@@ -484,3 +484,223 @@ test "Client.call, Server.run, and Server.emit encode directly into tx without s
     try testing.expectEqual(@as(u16, 3), ev.topic);
     try testing.expectEqualStrings("evt", (try rpc.codec.decode(LargeCapMsg, ev.payload)).data);
 }
+
+test "server recovers cleanly from transient LinkFull on Hello without client re-greeting" {
+    // 8-byte server->client wire cannot fit the 16-byte Hello reply until drained.
+    const SmallRig = struct {
+        a_to_b: [64]u8 = undefined,
+        b_to_a: [16]u8 = undefined,
+        loop: rpc.Loopback = undefined,
+        board: service.Board = .{},
+        c_rx: [Env.max_frame]u8 = undefined,
+        s_rx: [Env.max_frame]u8 = undefined,
+        tx: [Env.max_frame]u8 = undefined,
+        client: service.Client = undefined,
+        server: service.Server = undefined,
+    };
+    var rig: SmallRig = .{};
+    rig.loop = rpc.Loopback.init(&rig.a_to_b, &rig.b_to_a);
+    rig.client = service.Client.init(rig.loop.a(), &rig.c_rx, service.caps.client);
+    rig.server = service.Server.init(rig.loop.b(), &rig.s_rx, &rig.board, service.caps.server);
+
+    try rig.client.greet(&rig.tx);
+    // Occupy 4 bytes in server->client wire so 16-byte Hello reply hits LinkFull.
+    try rig.loop.b().send("fill");
+    try testing.expectError(error.LinkFull, rig.server.poll(&rig.tx));
+    try testing.expectEqual(@as(?u32, null), rig.server.peer_caps);
+
+    // Drain the blocking bytes and retry server.poll() WITHOUT client re-sending Hello.
+    var junk: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try rig.loop.a().receive(&junk));
+    try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
+    try testing.expectEqual(@as(?u32, service.caps.client), rig.server.peer_caps);
+    const ready = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).ready;
+    try testing.expectEqual(service.caps.server, ready);
+}
+
+test "server stages post-side-effect reply across transient LinkFull without re-running handler or leaking waiter" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+
+    const id = try rig.client.call(service.Add, Method.add, .{ .a = 19, .b = 23 }, 77, &rig.tx);
+
+    // Fill server->client wire completely so the response send fails with LinkFull.
+    const filler: [16]u8 = @splat(0xEE);
+    var filled: usize = 0;
+    while (rig.loop.b().send(&filler)) |_| {
+        filled += filler.len;
+    } else |_| {}
+    while (rig.loop.b().send("x")) |_| {
+        filled += 1;
+    } else |_| {}
+
+    try testing.expectError(error.LinkFull, rig.server.poll(&rig.tx));
+    try testing.expectEqual(@as(u32, 1), rig.board.calls);
+
+    // Retrying while still full must NOT re-execute the handler and emit must not overtake.
+    try testing.expectError(error.LinkFull, rig.server.poll(&rig.tx));
+    try testing.expectError(error.LinkFull, rig.server.emit(service.Sum, 5, .{ .sum = 9 }, &rig.tx));
+    try testing.expectEqual(@as(u32, 1), rig.board.calls);
+
+    // Drain filler bytes so wire has space; next poll flushes the staged response.
+    var drain: [64]u8 = undefined;
+    while (try rig.loop.a().receive(&drain) != 0) {}
+
+    try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
+    try testing.expectEqual(@as(u32, 1), rig.board.calls);
+
+    const resp = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id, resp.id);
+    try testing.expectEqual(@as(usize, 77), resp.waiter);
+    try testing.expectEqual(@as(u32, 42), (try rpc.codec.decode(service.Sum, resp.result.ok)).sum);
+    try testing.expectEqual(@as(usize, 0), rig.client.pending.count());
+}
+
+test "server preserves pre-side-effect unknown_method/bad_args and post-side-effect NoSpace replies" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+
+    // Pre-side-effect unknown_method with tiny tx rolls back unread() and succeeds on retry.
+    const id_missing = try rig.client.call(messages.Empty, Method.missing, .{}, 1, &rig.tx);
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
+    const r1 = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id_missing, r1.id);
+    try testing.expectEqual(rpc.Code.unknown_method, r1.result.err);
+
+    // Pre-side-effect bad_args with tiny tx rolls back unread() and succeeds on retry.
+    const id_bad = try rig.client.callBytes(Method.add, &.{0x01}, 2, &rig.tx);
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
+    const r2 = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id_bad, r2.id);
+    try testing.expectEqual(rpc.Code.bad_args, r2.result.err);
+
+    // Post-side-effect ok reply with tiny tx stages in server and flushes on next poll without re-running handler.
+    const id_ok = try rig.client.call(service.Add, Method.add, .{ .a = 3, .b = 4 }, 3, &rig.tx);
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try testing.expectEqual(@as(u32, 1), rig.board.calls);
+    try testing.expectEqual(rpc.Step.answered, try rig.server.poll(&rig.tx));
+    try testing.expectEqual(@as(u32, 1), rig.board.calls);
+    const r3 = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id_ok, r3.id);
+    try testing.expectEqual(@as(u32, 7), (try rpc.codec.decode(service.Sum, r3.result.ok)).sum);
+
+    // Server.emit flushes a staged response first so response precedes event on the wire.
+    const id_ord = try rig.client.call(service.Add, Method.add, .{ .a = 10, .b = 20 }, 4, &rig.tx);
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try rig.server.emit(service.Sum, 9, .{ .sum = 99 }, &rig.tx);
+    const first_in = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id_ord, first_in.id);
+    const second_in = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).event;
+    try testing.expectEqual(@as(u16, 9), second_in.topic);
+}
+
+test "Client.greet rejects duplicate greets, retries after failed send, and rejects unsolicited Hello" {
+    var rig: Rig = undefined;
+    rig.init();
+
+    // Unsolicited server Hello before client.greet() is refused as Unexpected.
+    try rig.toClient(rpc.Hello, rpc.Kind.hello, .{ .caps = service.caps.server });
+    try testing.expectError(error.Unexpected, rig.client.poll(&rig.tx));
+    try testing.expectEqual(@as(?u32, null), rig.client.peer_caps);
+
+    // Failed greet (NoSpace) leaves greeted == false so retry succeeds.
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, rig.client.greet(&tiny_tx));
+    try testing.expect(!rig.client.greeted);
+
+    try rig.client.greet(&rig.tx);
+    try testing.expect(rig.client.greeted);
+    // Second greet before or after handshake is refused as Unexpected.
+    try testing.expectError(error.Unexpected, rig.client.greet(&rig.tx));
+
+    try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
+    _ = (try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult;
+    try testing.expectError(error.Unexpected, rig.client.greet(&rig.tx));
+}
+
+test "wire zero Code is rejected on client and handler zero Code maps to failed" {
+    const ZeroSvc = struct {
+        fn badErr(_: *@This(), _: messages.Empty) rpc.Outcome(messages.Empty) {
+            return .{ .err = @fromBackingInt(0) };
+        }
+    };
+    const ZeroServer = rpc.Server(ZeroSvc, 32, .{.{ @as(u16, 1), ZeroSvc.badErr }});
+    var wires: [2][256]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var c_rx: [Env.max_frame]u8 = undefined;
+    var s_rx: [Env.max_frame]u8 = undefined;
+    var tx: [Env.max_frame]u8 = undefined;
+    var svc: ZeroSvc = .{};
+    var client = rpc.Client(2, 32).init(loop.a(), &c_rx, 1);
+    var server = ZeroServer.init(loop.b(), &s_rx, &svc, 2);
+
+    try client.greet(&tx);
+    try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
+    _ = (try client.poll(&tx)) orelse return error.TestUnexpectedResult;
+
+    // Handler returning raw 0 code must answer .failed so client is never left waiting.
+    const id = try client.call(messages.Empty, 1, .{}, 11, &tx);
+    try testing.expectEqual(rpc.Step.answered, try server.poll(&tx));
+    const resp = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id, resp.id);
+    try testing.expectEqual(rpc.Code.failed, resp.result.err);
+
+    // Raw wire Response with err code == 0 is rejected as BadTag without releasing pending slot.
+    const id2 = try client.call(messages.Empty, 1, .{}, 22, &tx);
+    var raw_resp: [rpc.frame.Header.bytes + 7]u8 = undefined;
+    (rpc.frame.Header{ .length = 7, .kind = rpc.Kind.response }).write(raw_resp[0..rpc.frame.Header.bytes]);
+    std.mem.writeInt(u32, raw_resp[rpc.frame.Header.bytes..][0..4], id2, .little);
+    raw_resp[rpc.frame.Header.bytes + 4] = 1; // ResultTag.err
+    std.mem.writeInt(u16, raw_resp[rpc.frame.Header.bytes + 5 ..][0..2], 0, .little);
+    try loop.b().send(&raw_resp);
+    try testing.expectError(error.BadTag, client.poll(&tx));
+    try testing.expectEqual(@as(usize, 1), client.pending.count());
+
+    // Raw wire Fault with code == 0 is rejected as BadTag.
+    var raw_fault: [rpc.frame.Header.bytes + 4]u8 = undefined;
+    (rpc.frame.Header{ .length = 4, .kind = rpc.Kind.fault }).write(raw_fault[0..rpc.frame.Header.bytes]);
+    std.mem.writeInt(u16, raw_fault[rpc.frame.Header.bytes..][0..2], 0, .little);
+    std.mem.writeInt(u16, raw_fault[rpc.frame.Header.bytes + 2 ..][0..2], rpc.Protocol.version, .little);
+    try loop.b().send(&raw_fault);
+    try testing.expectError(error.BadTag, client.poll(&tx));
+}
+
+test "zero-capacity Client and empty-route Server handshake, emit events, and refuse calls cleanly" {
+    const EmptyServer = rpc.Server(service.Board, 32, .{});
+    const EventOnlyClient = rpc.Client(0, 32);
+    var wires: [2][256]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var board: service.Board = .{};
+    var c_rx: [Env.max_frame]u8 = undefined;
+    var s_rx: [Env.max_frame]u8 = undefined;
+    var tx: [Env.max_frame]u8 = undefined;
+
+    var client = EventOnlyClient.init(loop.a(), &c_rx, 1);
+    var server = EmptyServer.init(loop.b(), &s_rx, &board, 2);
+
+    try client.greet(&tx);
+    try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
+    try testing.expectEqual(@as(u32, 2), ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).ready);
+
+    // Event-only client refuses calls with TableFull, yet receives server events cleanly.
+    try testing.expectError(error.TableFull, client.call(messages.Empty, 1, .{}, 0, &tx));
+    try testing.expectError(error.TableFull, client.callBytes(1, "", 0, &tx));
+    try server.emit(service.Sum, 4, .{ .sum = 123 }, &tx);
+    const ev = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).event;
+    try testing.expectEqual(@as(u16, 4), ev.topic);
+    try testing.expectEqual(@as(u32, 123), (try rpc.codec.decode(service.Sum, ev.payload)).sum);
+
+    // Empty-route server answers any request with unknown_method.
+    try rpc.link.post(loop.a(), Env.Request, rpc.Kind.request, .{ .id = 5, .method = 1, .args = "" }, &tx);
+    try testing.expectEqual(rpc.Step.answered, try server.poll(&tx));
+    var inbox: rpc.link.Inbox = .{ .buf = &c_rx };
+    const got = (try inbox.next(loop.a())) orelse return error.TestUnexpectedResult;
+    const dec = try rpc.codec.decode(Env.Response, got.payload);
+    try testing.expectEqual(@as(u32, 5), dec.id);
+    try testing.expectEqual(rpc.Code.unknown_method, dec.result.err);
+}

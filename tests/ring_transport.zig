@@ -338,3 +338,29 @@ test "minimal 2-byte Ring capacity transfers multi-wrap stream one byte at a tim
         try testing.expectEqual(ch, got[0]);
     }
 }
+
+test "zero-length receive returns 0 when healthy and fails closed as BadMessage when broken" {
+    var loop: Loop = .{};
+    try loop.init();
+    const wire = loop.link.transport();
+
+    var empty: [0]u8 = .{};
+    try testing.expectEqual(@as(usize, 0), try wire.receive(&empty));
+
+    // Corrupt incoming ring header and verify 0-length receive still detects and sticks BadMessage.
+    loop.setWord(Layout.At.magic, 0xDEAD_BEEF);
+    try testing.expectError(error.BadMessage, wire.receive(&empty));
+    loop.setWord(Layout.At.magic, Layout.magic);
+    try testing.expectError(error.BadMessage, wire.receive(&empty));
+}
+
+test "Ring.writeHeader clears dirty head, tail, and padding words before publishing magic" {
+    var mem: [Layout.header_bytes + 16]u8 align(4) = @splat(0xFF);
+    const r = try rpc.Ring.init(&mem);
+    r.writeHeader();
+
+    const idx = try r.load();
+    try testing.expectEqual(@as(u32, 0), idx.head);
+    try testing.expectEqual(@as(u32, 0), idx.tail);
+    for (mem[12..Layout.header_bytes]) |b| try testing.expectEqual(@as(u8, 0), b);
+}

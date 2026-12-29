@@ -234,3 +234,59 @@ test "fuzz: a ring header of any bytes is refused for good, or is a sound one" {
     const seed_past = fuzz_corpus.framed(past.len + steps.len, past ++ steps);
     try testing.fuzz({}, one, .{ .corpus = &.{ &seed_sound, &seed_past } });
 }
+
+test "adversarial PRNG: mid-stream header corruption sticks as BadMessage until writeHeader and reset" {
+    var prng = std.Random.DefaultPrng.init(0x5241_3842_BAD0_CAFE);
+    const rand = prng.random();
+    const fields = [_]usize{
+        Layout.At.magic, Layout.At.version, Layout.At.capacity,
+        Layout.At.head,  Layout.At.tail,
+    };
+
+    for (0..500) |_| {
+        var bench: Bench = .{};
+        try bench.init(rand.intRangeAtMost(u32, Layout.min_capacity, Limits.max_capacity));
+        const wire = bench.link.transport();
+
+        // Drive valid wrapped traffic first.
+        var tmp: [Limits.max_capacity]u8 = undefined;
+        for (0..8) |_| {
+            const wlen = rand.uintAtMost(usize, bench.capacity - 1);
+            rand.bytes(tmp[0..wlen]);
+            wire.send(tmp[0..wlen]) catch |err| try testing.expectEqual(error.LinkFull, err);
+            const rlen = rand.uintAtMost(usize, bench.capacity);
+            _ = try wire.receive(tmp[0..rlen]);
+        }
+
+        // Inject a guaranteed-invalid header word mid-stream.
+        const field = fields[rand.uintLessThan(usize, fields.len)];
+        const bad_val: u32 = switch (field) {
+            Layout.At.magic => Layout.magic ^ (@as(u32, 1) << rand.int(u5)),
+            Layout.At.version => Layout.version +% 1,
+            Layout.At.capacity => bench.capacity +% 1,
+            else => bench.capacity + rand.uintLessThan(u32, 16),
+        };
+        bench.setWord(field, bad_val);
+        try testing.expect(wire.poll() != 0);
+
+        var out: [8]u8 = undefined;
+        if (rand.boolean()) {
+            try testing.expectError(error.BadMessage, wire.receive(&out));
+        } else {
+            try testing.expectError(error.BadMessage, wire.send("x"));
+        }
+
+        // Silently repairing header without reset() must stay broken.
+        (try rpc.Ring.init(bench.mem())).writeHeader();
+        try testing.expectError(error.BadMessage, wire.receive(&out));
+        try testing.expectError(error.BadMessage, wire.send("y"));
+        try testing.expect(wire.poll() != 0);
+
+        // Explicit reset() after writeHeader() restores clean operation.
+        bench.link.reset();
+        try testing.expectEqual(@as(usize, 0), wire.poll());
+        try wire.send("z");
+        try testing.expectEqualSlices(u8, "z", out[0..try wire.receive(&out)]);
+        try bench.guardsHold();
+    }
+}

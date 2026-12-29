@@ -896,5 +896,170 @@ const ipc_unit_tests = struct {
         const sig = ipc.IpcSignal.init(.cpu0, .pair0, hw.bus()).withBase(ipc.ns_base_addr);
         try testing.expectEqual(ipc.ns_base_addr, sig.ipc_base);
         ipc.memoryBarrier();
+        ipc.dataSyncBarrier();
+        ipc.instructionBarrier();
+    }
+
+    test "validateSharedWindowIn and sharedSliceIn reject null address 0" {
+        const zero_win: ipc.Window = .{ .base = 0, .size = 4096 };
+        try testing.expectError(error.OutsideSharedSram, ipc.validateSharedWindowIn(zero_win, 0, 512));
+        try testing.expectError(error.OutsideSharedSram, ipc.sharedSliceIn(zero_win, 0, 512));
+        try ipc.validateSharedWindowIn(zero_win, 256, 512);
+    }
+
+    test "verifyNonCacheableMpu rejects reserved RBAR.SH == 0b01 and accepts valid shareability encodings" {
+        var hw: FakeHardware = .{};
+        hw.initBootMpu();
+
+        // SH = 0b01 (reserved/UNPREDICTABLE in Armv8-M) -> CacheableOrUnmapped.
+        hw.mpu_rbar[4] = 0x2210_0000 | (0b01 << 3) | 0x03;
+        try testing.expectError(error.CacheableOrUnmapped, ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096));
+
+        // SH = 0b00 (Non-shareable), 0b10 (Outer Shareable), 0b11 (Inner Shareable) all succeed.
+        for ([_]u32{ 0b00, 0b10, 0b11 }) |sh| {
+            hw.mpu_rbar[4] = 0x2210_0000 | (sh << 3) | 0x03;
+            try ipc.verifyNonCacheableMpu(hw.bus(), ipc.shared_sram_base, 4096);
+        }
+    }
+
+    test "IpcSignal counters wrap cleanly and drainDoorbell is bounded even if STA.RDY stays stuck" {
+        const StuckRdy = struct {
+            reads: u32 = 0,
+            fn bus(self: *@This()) ipc.Bus {
+                return .{ .ctx = self, .vtable = &.{ .read32 = r32, .write32 = w32 } };
+            }
+            fn r32(ctx: *anyopaque, addr: usize) u32 {
+                const self: *@This() = @ptrCast(@alignCast(ctx));
+                if (addr == ipc.channelRegAddr(ipc.base_addr, 0, ipc.ChannelReg.rxd)) self.reads += 1;
+                return ipc.Bits.sta_rdy;
+            }
+            fn w32(_: *anyopaque, _: usize, _: u32) void {}
+        };
+        var stuck: StuckRdy = .{};
+        const stuck_sig = ipc.IpcSignal.init(.cpu0, .pair0, stuck.bus());
+        try testing.expectEqual(ipc.ChannelGeom.fifo_depth, stuck_sig.drainDoorbell());
+        try testing.expectEqual(ipc.ChannelGeom.fifo_depth, stuck.reads);
+
+        var hw: FakeHardware = .{};
+        var sig = ipc.IpcSignal.init(.cpu0, .pair0, hw.bus());
+        sig.doorbells_sent = std.math.maxInt(u32);
+        sig.doorbells_coalesced = std.math.maxInt(u32);
+        sig.signal().notify();
+        try testing.expectEqual(@as(u32, 0), sig.doorbells_sent);
+        for (0..3) |_| sig.signal().notify();
+        // FIFO is now full; next notify coalesces and wraps cleanly to 0.
+        sig.signal().notify();
+        try testing.expectEqual(@as(u32, 0), sig.doorbells_coalesced);
+    }
+
+    test "adversarial PRNG: verifyNonCacheableMpu matches reference Armv8-M oracle and restores MPU_RNR" {
+        var prng = std.Random.DefaultPrng.init(0xA8D2_4D50_555F_0001);
+        const rand = prng.random();
+        const win_addr: usize = ipc.shared_sram_base + 0x1000;
+        const win_len: usize = 0x2000;
+        const win_end: usize = win_addr + win_len - 1;
+
+        var accepted: usize = 0;
+        var rejected: usize = 0;
+
+        for (0..500) |_| {
+            var hw: FakeHardware = .{};
+            const dregion: u32 = rand.intRangeAtMost(u32, 0, 8);
+            hw.mpu_type = dregion << 8;
+            hw.mpu_ctrl = if (rand.uintLessThan(u8, 10) == 0) 0 else 1;
+            const initial_rnr: u32 = rand.uintLessThan(u32, 8);
+            hw.mpu_rnr = initial_rnr;
+
+            // Populate MAIR0/MAIR1 with mix of 0x44, 0xFF, 0x00, 0x04.
+            const attrs = [_]u8{ 0x44, 0xFF, 0x00, 0x04 };
+            hw.mpu_mair0 = 0;
+            hw.mpu_mair1 = 0;
+            for (0..8) |a_idx| {
+                const byte: u32 = attrs[rand.uintLessThan(usize, attrs.len)];
+                if (a_idx < 4) {
+                    hw.mpu_mair0 |= byte << @intCast(a_idx * 8);
+                } else {
+                    hw.mpu_mair1 |= byte << @intCast((a_idx - 4) * 8);
+                }
+            }
+
+            // Fill random regions, biased so valid single-cover tables occur often.
+            const make_valid = rand.uintLessThan(u8, 3) == 0 and dregion > 0 and hw.mpu_ctrl == 1;
+            const valid_slot = if (dregion > 0) rand.uintLessThan(u32, dregion) else 0;
+            for (0..8) |r| {
+                if (make_valid and r == valid_slot) {
+                    const sh: u32 = switch (rand.uintLessThan(u8, 3)) {
+                        0 => 0b00,
+                        1 => 0b10,
+                        else => 0b11,
+                    };
+                    const ap: u32 = rand.uintLessThan(u32, 2);
+                    const a_idx: u32 = rand.uintLessThan(u32, 8);
+                    // Force chosen attr slot to 0x44.
+                    if (a_idx < 4) {
+                        const shf: u5 = @intCast(a_idx * 8);
+                        hw.mpu_mair0 = (hw.mpu_mair0 & ~(@as(u32, 0xFF) << shf)) | (@as(u32, 0x44) << shf);
+                    } else {
+                        const shf: u5 = @intCast((a_idx - 4) * 8);
+                        hw.mpu_mair1 = (hw.mpu_mair1 & ~(@as(u32, 0xFF) << shf)) | (@as(u32, 0x44) << shf);
+                    }
+                    hw.mpu_rbar[r] = @as(u32, @intCast(ipc.shared_sram_base)) | (sh << 3) | (ap << 1) | 1;
+                    hw.mpu_rlar[r] = @as(u32, @intCast(ipc.shared_sram_base + 0x7FE0)) | (a_idx << 1) | 1;
+                } else if (!make_valid) {
+                    const en: u32 = rand.uintLessThan(u32, 2);
+                    const base_off: u32 = rand.uintLessThan(u32, 16) * 0x800;
+                    const lim_off: u32 = rand.uintLessThan(u32, 16) * 0x800;
+                    const sh: u32 = rand.uintLessThan(u32, 4);
+                    const ap: u32 = rand.uintLessThan(u32, 4);
+                    const a_idx: u32 = rand.uintLessThan(u32, 8);
+                    hw.mpu_rbar[r] = (@as(u32, @intCast(ipc.shared_sram_base)) + base_off) | (sh << 3) | (ap << 1) | 1;
+                    hw.mpu_rlar[r] = (@as(u32, @intCast(ipc.shared_sram_base)) + lim_off) | (a_idx << 1) | en;
+                }
+            }
+
+            // Independent reference oracle.
+            const expected: ipc.MpuError!void = oracle: {
+                if (dregion == 0) break :oracle error.NoRegions;
+                if ((hw.mpu_ctrl & 1) == 0) break :oracle error.MpuDisabled;
+                var matches: u32 = 0;
+                var m_rbar: u32 = 0;
+                var m_rlar: u32 = 0;
+                for (0..dregion) |r| {
+                    const rbar = hw.mpu_rbar[r];
+                    const rlar = hw.mpu_rlar[r];
+                    if ((rlar & 1) == 0) continue;
+                    const rb: usize = rbar & ~@as(usize, 0x1F);
+                    const rl: usize = rlar | 0x1F;
+                    if (rl < rb) continue;
+                    if (win_end < rb or win_addr > rl) continue;
+                    if (win_addr < rb or win_end > rl) break :oracle error.CacheableOrUnmapped;
+                    matches += 1;
+                    if (matches > 1) break :oracle error.CacheableOrUnmapped;
+                    m_rbar = rbar;
+                    m_rlar = rlar;
+                }
+                if (matches != 1) break :oracle error.CacheableOrUnmapped;
+                if (((m_rbar >> 3) & 0x3) == 0b01) break :oracle error.CacheableOrUnmapped;
+                if (((m_rbar >> 1) & 0x3) >= 2) break :oracle error.ReadOnly;
+                const ai: u5 = @intCast((m_rlar >> 1) & 0x7);
+                const attr: u8 = if (ai < 4)
+                    @truncate(hw.mpu_mair0 >> (ai * 8))
+                else
+                    @truncate(hw.mpu_mair1 >> ((ai - 4) * 8));
+                if (attr != ipc.normal_non_cacheable_attr) break :oracle error.CacheableOrUnmapped;
+            };
+
+            const actual = ipc.verifyNonCacheableMpu(hw.bus(), win_addr, win_len);
+            // MPU_RNR must ALWAYS be restored regardless of pass or error.
+            try testing.expectEqual(initial_rnr, hw.mpu_rnr);
+            if (expected) |_| {
+                try actual;
+                accepted += 1;
+            } else |want_err| {
+                try testing.expectError(want_err, actual);
+                rejected += 1;
+            }
+        }
+        try testing.expect(accepted > 0 and rejected > 0);
     }
 };
