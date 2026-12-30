@@ -10,14 +10,6 @@ const rpc = @import("fw_rpc");
 const messages = @import("messages.zig");
 const Env = messages.Env;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 test "the frame kinds keep their numbers" {
     try testing.expectEqual(@as(u16, 1), rpc.Kind.hello);
     try testing.expectEqual(@as(u16, 2), rpc.Kind.request);
@@ -152,4 +144,56 @@ test "Envelope(0) allows empty bodies, rejects non-empty bodies, and preserves t
 test "Hello.check reports BadMagic before VersionMismatch when both are wrong" {
     const both_bad: rpc.Hello = .{ .magic = 0x1234_5678, .version = 99, .caps = 0 };
     try testing.expectError(error.BadMagic, both_bad.check());
+}
+
+test "malformed Hello, Request, Event, and Response payloads fail with Truncated, Trailing, or Oversize" {
+    // Hello: 10 bytes exact (u32 magic + u16 version + u32 caps).
+    var hello_buf: [rpc.codec.maxSize(rpc.Hello)]u8 = undefined;
+    const hello_raw = try rpc.codec.encode(rpc.Hello, .{ .caps = 1 }, &hello_buf);
+    try testing.expectError(error.Truncated, rpc.codec.decode(rpc.Hello, hello_raw[0 .. hello_raw.len - 1]));
+    var hello_extra: [hello_buf.len + 1]u8 = undefined;
+    @memcpy(hello_extra[0..hello_raw.len], hello_raw);
+    hello_extra[hello_raw.len] = 0;
+    try testing.expectError(error.Trailing, rpc.codec.decode(rpc.Hello, &hello_extra));
+
+    // Request: Truncated, Trailing, and Oversize args length.
+    var req_buf: [rpc.codec.maxSize(Env.Request)]u8 = undefined;
+    const req_raw = try rpc.codec.encode(Env.Request, .{ .id = 1, .method = 2, .args = "ab" }, &req_buf);
+    try testing.expectError(error.Truncated, rpc.codec.decode(Env.Request, req_raw[0 .. req_raw.len - 1]));
+    var req_extra: [64]u8 = undefined;
+    @memcpy(req_extra[0..req_raw.len], req_raw);
+    req_extra[req_raw.len] = 0xFF;
+    try testing.expectError(error.Trailing, rpc.codec.decode(Env.Request, req_extra[0 .. req_raw.len + 1]));
+    var req_over: [10]u8 = undefined;
+    std.mem.writeInt(u32, req_over[0..4], 1, .little);
+    std.mem.writeInt(u16, req_over[4..6], 2, .little);
+    std.mem.writeInt(u32, req_over[6..10], Env.Request.max_len.args + 1, .little);
+    try testing.expectError(error.Oversize, rpc.codec.decode(Env.Request, &req_over));
+
+    // Event: Truncated, Trailing, and Oversize payload length.
+    var ev_buf: [rpc.codec.maxSize(Env.Event)]u8 = undefined;
+    const ev_raw = try rpc.codec.encode(Env.Event, .{ .topic = 9, .payload = "xy" }, &ev_buf);
+    try testing.expectError(error.Truncated, rpc.codec.decode(Env.Event, ev_raw[0 .. ev_raw.len - 1]));
+    var ev_extra: [64]u8 = undefined;
+    @memcpy(ev_extra[0..ev_raw.len], ev_raw);
+    ev_extra[ev_raw.len] = 0;
+    try testing.expectError(error.Trailing, rpc.codec.decode(Env.Event, ev_extra[0 .. ev_raw.len + 1]));
+    var ev_over: [6]u8 = undefined;
+    std.mem.writeInt(u16, ev_over[0..2], 9, .little);
+    std.mem.writeInt(u32, ev_over[2..6], Env.Event.max_len.payload + 1, .little);
+    try testing.expectError(error.Oversize, rpc.codec.decode(Env.Event, &ev_over));
+
+    // Response: Truncated, Trailing, and Oversize ok length.
+    var resp_buf: [rpc.codec.maxSize(Env.Response)]u8 = undefined;
+    const resp_raw = try rpc.codec.encode(Env.Response, .{ .id = 3, .result = .{ .ok = "z" } }, &resp_buf);
+    try testing.expectError(error.Truncated, rpc.codec.decode(Env.Response, resp_raw[0 .. resp_raw.len - 1]));
+    var resp_extra: [64]u8 = undefined;
+    @memcpy(resp_extra[0..resp_raw.len], resp_raw);
+    resp_extra[resp_raw.len] = 0;
+    try testing.expectError(error.Trailing, rpc.codec.decode(Env.Response, resp_extra[0 .. resp_raw.len + 1]));
+    var resp_over: [9]u8 = undefined;
+    std.mem.writeInt(u32, resp_over[0..4], 3, .little);
+    resp_over[4] = 0; // ResultTag.ok
+    std.mem.writeInt(u32, resp_over[5..9], Env.Result.max_len.ok + 1, .little);
+    try testing.expectError(error.Oversize, rpc.codec.decode(Env.Response, &resp_over));
 }

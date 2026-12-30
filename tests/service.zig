@@ -85,8 +85,8 @@ pub const Rig = struct {
     pub fn init(self: *Rig) void {
         self.* = .{};
         self.loop = rpc.Loopback.init(&self.wires[0], &self.wires[1]);
-        self.client = Client.init(self.loop.a(), &self.client_rx, caps.client);
-        self.server = Server.init(self.loop.b(), &self.server_rx, &self.board, caps.server);
+        self.client = Client.init(self.loop.a(), &self.client_rx, caps.client) catch unreachable;
+        self.server = Server.init(self.loop.b(), &self.server_rx, &self.board, caps.server) catch unreachable;
     }
 
     /// Run the handshake to the point where calls are accepted.

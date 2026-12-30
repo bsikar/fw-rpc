@@ -15,16 +15,43 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Install Zig 0.17.0
         run: |
-          curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o /tmp/zig.tar.xz
+          ZIG_TARBALL="/tmp/zig-x86_64-linux-0.17.0.tar.xz"
+          ZIG_SHA256="1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026"
+          curl -fsSL "https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz" -o "$ZIG_TARBALL"
+          echo "${ZIG_SHA256}  ${ZIG_TARBALL}" | sha256sum -c -
           mkdir -p /tmp/zig-0.17.0
-          tar -xf /tmp/zig.tar.xz -C /tmp/zig-0.17.0 --strip-components=1
+          tar -xf "$ZIG_TARBALL" -C /tmp/zig-0.17.0 --strip-components=1
           echo "/tmp/zig-0.17.0" >> "$GITHUB_PATH"
       - name: Verify formatting
-        run: zig fmt --check build.zig src tests
-      - name: Run unit tests
-        run: zig build test --summary all
+        run: zig fmt --check build.zig build.zig.zon src tests
+      - name: Run unit tests (Debug) and enforce test contract
+        run: |
+          set -o pipefail
+          rm -rf .zig-cache
+          zig build test --summary all 2>&1 | tee /tmp/zig-test-debug.log
+          python3 - <<'PYEOF'
+          import json, pathlib, re, sys
+
+          contract = json.loads(pathlib.Path(".zig-test-contract.json").read_text())
+          for p in contract["test_roots"] + contract["covered_sources"]:
+              if not pathlib.Path(p).is_file():
+                  sys.exit(f"Missing contract path: {p}")
+          log = pathlib.Path("/tmp/zig-test-debug.log").read_text()
+          m = re.search(r"(\d+)/(\d+) tests passed", log)
+          if not m:
+              sys.exit("Could not parse test pass count from zig build test output")
+          passed, total = int(m.group(1)), int(m.group(2))
+          minimum = contract["minimum_tests"]
+          if passed != total or passed < minimum:
+              sys.exit(f"Contract violation: {passed}/{total} passed (minimum_tests={minimum})")
+          print(f"Test contract satisfied: {passed}/{total} passed >= {minimum}")
+          PYEOF
+      - name: Run unit tests (ReleaseSafe)
+        run: zig build test -Doptimize=ReleaseSafe --summary all
       - name: Verify freestanding ARM and ARM64 build
         run: zig build check-freestanding

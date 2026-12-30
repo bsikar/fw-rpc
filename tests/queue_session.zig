@@ -14,16 +14,8 @@ const MockQueue = @import("mock_queue.zig").MockQueue;
 const Env = service.Env;
 const Method = service.Method;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const header = rpc.frame.Header.bytes;
-const used = 2;
+const used = rpc.QueueTransport.Used.bytes;
 
 /// An `add` request on the wire: the header, an id, a method, a length and
 /// the two arguments.
@@ -66,13 +58,13 @@ fn Rig(comptime message_bytes: usize, comptime depth: usize) type {
             const Client = service.Client;
             const Server = service.Server;
             const caps = service.caps;
-            self.client = Client.init(self.links[0].transport(), &self.client_rx, caps.client);
+            self.client = Client.init(self.links[0].transport(), &self.client_rx, caps.client) catch unreachable;
             self.server = Server.init(
                 self.links[1].transport(),
                 &self.server_rx,
                 &self.board,
                 caps.server,
-            );
+            ) catch unreachable;
         }
 
         fn open(self: *Self) !void {

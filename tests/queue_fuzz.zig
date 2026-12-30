@@ -21,14 +21,6 @@ const rpc = @import("fw_rpc");
 const MockQueue = @import("mock_queue.zig").MockQueue;
 const fuzz_corpus = @import("fuzz_corpus.zig");
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const Limits = struct {
     const used = 2;
     const max_message = 24;

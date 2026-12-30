@@ -11,9 +11,10 @@
 //! * a tagged union is its integer tag and then the active field, which is
 //!   any of the above, another tagged union, or `void` for nothing at all.
 //!
-//! A union's tag must be an enum of explicit width, `union(enum(u8))` or a
-//! named enum, so the tag on the wire never depends on how many fields there
-//! are.
+//! Always give wire enums and union tags an explicit fixed-width backing
+//! integer (such as `enum(u8)`, `enum(u16)`, or `union(enum(u8))`). Implicitly
+//! tagged enums with 129..256 variants have a `u8` tag that passes `wireInt()`
+//! but silently widens to `u16` at 257 variants, changing the wire layout.
 //!
 //! A slice has no size of its own, so its owner bounds each one by name:
 //!
@@ -25,7 +26,8 @@
 //!
 //! That bound is what gives every message a comptime `maxSize`, and it is
 //! enforced in both directions. A slice inside a union is bounded by the
-//! union's own `max_len`. Any other field type is a compile error.
+//! union's own `max_len`. Unused or misspelled entries in `max_len` are a
+//! compile error. Any other field type is a compile error.
 //!
 //! The encoding is canonical: one value has one encoding, and a buffer that
 //! decodes at all re-encodes to the same bytes.
@@ -99,6 +101,13 @@ pub fn decode(comptime T: type, in: []const u8) Error!T {
     return value;
 }
 
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return a_start < (b_start +| b.len) and b_start < (a_start +| a.len);
+}
+
 fn shapeMax(comptime how: Shape) comptime_int {
     switch (how) {
         .int, .tag => |Int| return @sizeOf(Int),
@@ -130,6 +139,8 @@ fn shapeSize(comptime how: Shape, value: anytype) Error!usize {
         },
         .choice => |Union| switch (value) {
             inline else => |active, tag| {
+                const TagT = std.meta.Tag(Union);
+                if (@hasDecl(TagT, "isValid") and !tag.isValid()) return error.BadTag;
                 const inner = comptime shape(Union, @tagName(tag), @TypeOf(active));
                 const inner_len = try shapeSize(inner, active);
                 return std.math.add(usize, @sizeOf(TagInt(Union)), inner_len) catch error.Oversize;
@@ -146,7 +157,9 @@ fn put(comptime how: Shape, value: anytype, out: []u8, at: *usize) void {
         .none => {},
         .bytes => {
             putInt(Len, @intCast(value.len), out, at);
-            @memcpy(out[at.*..][0..value.len], value);
+            const dest = out[at.*..][0..value.len];
+            std.debug.assert(!slicesOverlap(value, dest));
+            @memcpy(dest, value);
             at.* += value.len;
         },
         .choice => |Union| switch (value) {
@@ -169,8 +182,10 @@ fn take(comptime T: type, comptime how: Shape, rest: *[]const u8) Error!T {
         .none => return {},
         .bytes => |max| return takeBytes(max, rest),
         .choice => {
+            const TagT = std.meta.Tag(T);
             const raw = try takeInt(TagInt(T), rest);
-            const tag = std.enums.fromInt(std.meta.Tag(T), raw) orelse return error.BadTag;
+            const tag = std.enums.fromInt(TagT, raw) orelse return error.BadTag;
+            if (@hasDecl(TagT, "isValid") and !tag.isValid()) return error.BadTag;
             switch (tag) {
                 inline else => |which| {
                     const name = @tagName(which);
@@ -208,8 +223,23 @@ fn takeBytes(max: usize, rest: *[]const u8) Error![]const u8 {
 /// and types in separate slices.
 const Field = struct { name: [:0]const u8, type: type };
 
+fn validateMaxLen(comptime Owner: type) void {
+    if (!@hasDecl(Owner, "max_len")) return;
+    const MaxLenT = @TypeOf(Owner.max_len);
+    const info = @typeInfo(MaxLenT);
+    if (info != .@"struct") {
+        @compileError(@typeName(Owner) ++ ".max_len must be a struct");
+    }
+    for (info.@"struct".field_names) |name| {
+        if (!@hasField(Owner, name) or @FieldType(Owner, name) != []const u8) {
+            @compileError(@typeName(Owner) ++ ".max_len." ++ name ++ ": does not match any []const u8 field");
+        }
+    }
+}
+
 fn fields(comptime T: type) []const Field {
     if (@typeInfo(T) != .@"struct") @compileError(@typeName(T) ++ " is not a struct");
+    comptime validateMaxLen(T);
     return comptime list: {
         const info = @typeInfo(T).@"struct";
         var out: [info.field_names.len]Field = undefined;
@@ -227,6 +257,7 @@ fn shape(comptime Owner: type, comptime name: []const u8, comptime T: type) Shap
         .@"enum" => |info| return .{ .tag = wireInt(info.tag_type) },
         .@"union" => |info| {
             if (info.tag_type == null) @compileError(where ++ ": union has no tag");
+            comptime validateMaxLen(T);
             _ = wireInt(TagInt(T));
             return .{ .choice = T };
         },

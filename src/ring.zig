@@ -8,11 +8,32 @@
 //! less than the capacity. The ring is empty when the two are equal, so one
 //! byte is always left unused and a ring holds `capacity - 1` bytes.
 //!
-//! This file knows the layout and nothing about ordering. When each store is
-//! made, and what stands between them, belongs to `ring_transport.zig`.
+//! `Layout.line` is 32 bytes (matching Cortex-M85/M33 D-cache lines); targets
+//! with wider cache lines (e.g. 64-byte AArch64) should map shared rings as
+//! Normal Non-cacheable or pad externally. `writeHeader()` and `load()` enforce
+//! header publication ordering via `memoryBarrier()`, while data-vs-index
+//! ordering belongs to `ring_transport.zig`.
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+/// Compiler + hardware full memory barrier that cannot be reordered across
+/// header or payload memory accesses even when inlined or devirtualized.
+pub inline fn memoryBarrier() void {
+    switch (builtin.cpu.arch) {
+        .thumb, .thumbeb, .arm, .armeb => asm volatile ("dmb sy" ::: .{ .memory = true }),
+        .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
+        .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
+        .riscv32, .riscv64 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
+        else => {
+            const Fallback = struct {
+                var sink: u32 = 0;
+            };
+            _ = @atomicRmw(u32, &Fallback.sink, .Xchg, 0, .seq_cst);
+            asm volatile ("" ::: .{ .memory = true });
+        },
+    }
+}
 
 /// Where everything is. On the wire between two cores, so pinned.
 pub const Layout = struct {
@@ -20,8 +41,8 @@ pub const Layout = struct {
     pub const magic: u32 = 0x42384152;
     pub const version: u32 = 1;
 
-    /// One cache line. `head` and `tail` each get a line to themselves, so
-    /// the two cores never write the same one.
+    /// One cache line (32 bytes, Cortex-M85/M33). `head` and `tail` each get a
+    /// line to themselves, so the two cores never write the same one.
     pub const line = 32;
 
     /// Byte offsets of the header's fields. Each is a little-endian `u32`.
@@ -63,27 +84,18 @@ pub const Ring = struct {
     /// Write a fresh header: an empty ring of this memory's capacity. One
     /// core does this, with the other stopped, before either uses the ring.
     pub fn writeHeader(self: Ring) void {
-        // Zero every header word via volatile aligned stores so magic is
-        // cleared first and head/tail/padding zeroes cannot reorder past the
-        // final magic publish.
-        var off: usize = 0;
+        // Clear magic first and fence so a concurrent reader polling `load()`
+        // rejects the ring before remaining header words are zeroed/rewritten.
+        self.word(Layout.At.magic).* = 0;
+        memoryBarrier();
+        var off: usize = @sizeOf(u32);
         while (off < Layout.header_bytes) : (off += @sizeOf(u32)) {
             self.word(off).* = 0;
         }
         self.word(Layout.At.capacity).* = std.mem.nativeToLittle(u32, self.capacity());
         self.word(Layout.At.version).* = std.mem.nativeToLittle(u32, Layout.version);
-        headerBarrier();
+        memoryBarrier();
         self.word(Layout.At.magic).* = std.mem.nativeToLittle(u32, Layout.magic);
-    }
-
-    inline fn headerBarrier() void {
-        switch (builtin.cpu.arch) {
-            .thumb, .thumbeb, .arm, .armeb => asm volatile ("dmb sy" ::: .{ .memory = true }),
-            .aarch64, .aarch64_be => asm volatile ("dmb sy" ::: .{ .memory = true }),
-            .x86_64 => asm volatile ("mfence" ::: .{ .memory = true }),
-            .riscv32, .riscv64 => asm volatile ("fence iorw, iorw" ::: .{ .memory = true }),
-            else => asm volatile ("" ::: .{ .memory = true }),
-        }
     }
 
     /// Data bytes in the ring. One of them is never used.
@@ -91,23 +103,26 @@ pub const Ring = struct {
         return @intCast(self.mem.len - Layout.header_bytes);
     }
 
-    /// Read the header. The other core wrote part of it, so none of it is
-    /// believed until it has been checked: a wrong magic, version or
-    /// capacity, or an index past the data, is `BadMessage`.
+    /// Read the header. `magic` is checked first followed by a full acquire
+    /// barrier before reading `version`, `capacity`, `head`, and `tail`.
+    /// A wrong magic, version or capacity, or an index past the data, is
+    /// `BadMessage`.
     pub fn load(self: Ring) error{BadMessage}!Indices {
+        if (self.read(Layout.At.magic) != Layout.magic) return error.BadMessage;
+        memoryBarrier();
+        if (self.read(Layout.At.version) != Layout.version) return error.BadMessage;
+        if (self.read(Layout.At.capacity) != self.capacity()) return error.BadMessage;
         const indices: Indices = .{
             .head = self.read(Layout.At.head),
             .tail = self.read(Layout.At.tail),
         };
-        if (self.read(Layout.At.magic) != Layout.magic) return error.BadMessage;
-        if (self.read(Layout.At.version) != Layout.version) return error.BadMessage;
-        if (self.read(Layout.At.capacity) != self.capacity()) return error.BadMessage;
         if (indices.head >= self.capacity()) return error.BadMessage;
         if (indices.tail >= self.capacity()) return error.BadMessage;
         return indices;
     }
 
-    /// Bytes written and not yet read.
+    /// Bytes written and not yet read. Returns `0` if either index is out of
+    /// range (`>= capacity()`).
     pub fn used(self: Ring, indices: Indices) u32 {
         const cap = self.capacity();
         if (indices.head >= cap or indices.tail >= cap) return 0;
@@ -126,26 +141,30 @@ pub const Ring = struct {
         return @intCast(sum % self.capacity());
     }
 
-    /// Copy `bytes` into the data starting at `index`, wrapping at the end.
-    pub fn write(self: Ring, index: u32, bytes: []const u8) void {
-        if (bytes.len == 0) return;
+    /// Copy up to `capacity()` bytes of `bytes` into the data starting at
+    /// `index`, wrapping at the end, and return the byte count written.
+    pub fn write(self: Ring, index: u32, bytes: []const u8) usize {
+        if (bytes.len == 0) return 0;
         const data = self.mem[Layout.header_bytes..];
         const start: usize = @as(usize, index) % data.len;
         const count = @min(bytes.len, data.len);
         const first = @min(count, data.len - start);
         @memcpy(data[start..][0..first], bytes[0..first]);
         @memcpy(data[0 .. count - first], bytes[first..count]);
+        return count;
     }
 
-    /// Copy data starting at `index` into `into`, wrapping at the end.
-    pub fn copy(self: Ring, index: u32, into: []u8) void {
-        if (into.len == 0) return;
+    /// Copy up to `capacity()` bytes of data starting at `index` into `into`,
+    /// wrapping at the end, and return the byte count copied.
+    pub fn copy(self: Ring, index: u32, into: []u8) usize {
+        if (into.len == 0) return 0;
         const data = self.mem[Layout.header_bytes..];
         const start: usize = @as(usize, index) % data.len;
         const count = @min(into.len, data.len);
         const first = @min(count, data.len - start);
         @memcpy(into[0..first], data[start..][0..first]);
         @memcpy(into[first..count], data[0 .. count - first]);
+        return count;
     }
 
     pub fn publishHead(self: Ring, head: u32) void {

@@ -23,14 +23,6 @@ const fuzz_corpus = @import("fuzz_corpus.zig");
 const Env = service.Env;
 const Kind = rpc.Kind;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const Limits = struct {
     /// The largest payload any test message can have.
     const max_payload = blk: {
@@ -108,10 +100,10 @@ fn serverHolds(in: []const u8) !bool {
     var answered = false;
     for (0..Limits.polls) |_| switch (rig.server.poll(&rig.tx) catch break) {
         .idle => break,
-        .greeted => {},
+        .greeted => return error.TestUnexpectedResult,
         .answered => answered = true,
     };
-    try wellFormed(rig.loop.a(), &.{ Kind.hello, Kind.response, Kind.fault });
+    try wellFormed(rig.loop.a(), &.{ Kind.response, Kind.fault });
     return answered;
 }
 
@@ -131,7 +123,8 @@ fn clientHolds(in: []const u8) !bool {
     for (0..Limits.polls) |_| {
         const incoming = (rig.client.poll(&rig.tx) catch break) orelse break;
         switch (incoming) {
-            .ready, .event => {},
+            .ready => return error.TestUnexpectedResult,
+            .event => {},
             .response => |response| {
                 try testing.expect(!answered);
                 try testing.expectEqual(id, response.id);
@@ -400,8 +393,8 @@ test "adversarial PRNG: stateful session with transient LinkFull backpressure ne
 
     var rig: SmallWireRig = .{};
     rig.loop = rpc.Loopback.init(&rig.a_to_b, &rig.b_to_a);
-    rig.client = service.Client.init(rig.loop.a(), &rig.c_rx, service.caps.client);
-    rig.server = service.Server.init(rig.loop.b(), &rig.s_rx, &rig.board, service.caps.server);
+    rig.client = try service.Client.init(rig.loop.a(), &rig.c_rx, service.caps.client);
+    rig.server = try service.Server.init(rig.loop.b(), &rig.s_rx, &rig.board, service.caps.server);
 
     try rig.client.greet(&rig.tx);
     try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));

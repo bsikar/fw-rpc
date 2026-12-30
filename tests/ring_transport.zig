@@ -12,14 +12,6 @@ const Layout = rpc.ring.Layout;
 const MockSignal = @import("mock_signal.zig").MockSignal;
 const Entry = MockSignal.Entry;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const capacity = 8;
 
 /// A transport that writes and reads the same ring, with a signal that
@@ -311,9 +303,9 @@ test "direct Ring helpers guard out-of-range indices and u32 advance overflow" {
 
     // Out-of-range write/copy indices wrap modulo capacity and clamp oversized slices.
     const big = "0123456789ABCDEF";
-    r.write(99, big);
+    try testing.expectEqual(@as(usize, 8), r.write(99, big));
     var out: [16]u8 = @splat(0xEE);
-    r.copy(99, &out);
+    try testing.expectEqual(@as(usize, 8), r.copy(99, &out));
     try testing.expectEqualSlices(u8, big[0..8], out[0..8]);
     try testing.expectEqual(@as(u8, 0xEE), out[8]);
 }
@@ -363,4 +355,63 @@ test "Ring.writeHeader clears dirty head, tail, and padding words before publish
     try testing.expectEqual(@as(u32, 0), idx.head);
     try testing.expectEqual(@as(u32, 0), idx.tail);
     for (mem[12..Layout.header_bytes]) |b| try testing.expectEqual(@as(u8, 0), b);
+}
+
+test "Ring.init rejects RingTooBig on 64-bit targets" {
+    if (@sizeOf(usize) > 4) {
+        var dummy: [4]u8 align(4) = undefined;
+        const too_big_len: usize = @as(usize, Layout.header_bytes) + std.math.maxInt(u32) + 1;
+        const huge: []align(4) u8 = dummy[0..].ptr[0..too_big_len];
+        try testing.expectError(error.RingTooBig, rpc.Ring.init(huge));
+    }
+}
+
+test "RingTransport.send empty slice as first operation detects and sticks BadMessage on corrupt ring" {
+    var loop: Loop = .{};
+    try loop.init();
+    loop.setWord(Layout.At.magic, 0xBAD0_0000);
+    const wire = loop.link.transport();
+
+    try testing.expectError(error.BadMessage, wire.send(""));
+    loop.setWord(Layout.At.magic, Layout.magic);
+    try testing.expectError(error.BadMessage, wire.send(""));
+    var out: [4]u8 = undefined;
+    try testing.expectError(error.BadMessage, wire.receive(&out));
+}
+
+test "RingTransport shadows locally owned out.head and in.tail to catch in-range peer corruption" {
+    var out_mem: [Layout.header_bytes + capacity]u8 align(4) = undefined;
+    var in_mem: [Layout.header_bytes + capacity]u8 align(4) = undefined;
+    const out_ring = try rpc.Ring.init(&out_mem);
+    const in_ring = try rpc.Ring.init(&in_mem);
+    out_ring.writeHeader();
+    in_ring.writeHeader();
+
+    var sig: MockSignal = .{};
+    var rt = rpc.RingTransport.init(out_ring, in_ring, sig.signal());
+    const wire = rt.transport();
+
+    // Establish local_out_head = 2 via a valid send.
+    try wire.send("hi");
+    // Peer corrupts our locally owned out.head to another in-range value (1 < capacity).
+    out_ring.publishHead(1);
+    try testing.expectError(error.BadMessage, wire.send("x"));
+    try testing.expectError(error.BadMessage, wire.send(""));
+
+    // Reset, reformat, and test local_in_tail corruption.
+    out_ring.writeHeader();
+    in_ring.writeHeader();
+    rt.reset();
+
+    // Simulate peer writing 3 bytes into in_ring, then we consume 2 (local_in_tail = 2).
+    _ = in_ring.write(0, "abc");
+    in_ring.publishHead(3);
+    var dst: [2]u8 = undefined;
+    try testing.expectEqual(@as(usize, 2), try wire.receive(&dst));
+    try testing.expectEqualStrings("ab", &dst);
+
+    // Peer corrupts our locally owned in.tail to another in-range value (0 < capacity).
+    in_ring.publishTail(0);
+    try testing.expect(wire.poll() != 0);
+    try testing.expectError(error.BadMessage, wire.receive(&dst));
 }
