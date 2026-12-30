@@ -12,14 +12,6 @@ const messages = @import("messages.zig");
 const Blob = messages.Blob;
 const Mixed = messages.Mixed;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const header_bytes = rpc.frame.Header.bytes;
 
 /// A length prefix, as the wire carries it.
@@ -399,4 +391,36 @@ test "adversarial PRNG: codec round-trip, canary preservation, and canonical mut
             );
         }
     }
+}
+
+test "union tag enum with isValid rejects invalid tags on encode and decode" {
+    const ValidatedTag = enum(u8) {
+        invalid = 0,
+        num = 1,
+        bytes = 2,
+
+        pub fn isValid(self: @This()) bool {
+            return self != .invalid;
+        }
+    };
+    const ValidatedUnion = union(ValidatedTag) {
+        invalid: void,
+        num: u16,
+        bytes: []const u8,
+
+        pub const max_len = .{ .bytes = 8 };
+    };
+    const Msg = struct { u: ValidatedUnion };
+
+    var out: [codec.maxSize(Msg)]u8 = @splat(0x7E);
+    try testing.expectError(error.BadTag, codec.encode(Msg, .{ .u = .invalid }, &out));
+    for (out) |b| try testing.expectEqual(@as(u8, 0x7E), b);
+
+    // Valid variant encodes and decodes cleanly.
+    const raw = try codec.encode(Msg, .{ .u = .{ .num = 0x1234 } }, &out);
+    const decoded = try codec.decode(Msg, raw);
+    try testing.expectEqual(@as(u16, 0x1234), decoded.u.num);
+
+    // Wire tag 0 (invalid per isValid()) is rejected as BadTag.
+    try testing.expectError(error.BadTag, codec.decode(Msg, &.{0x00}));
 }

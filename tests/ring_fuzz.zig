@@ -24,14 +24,6 @@ const Layout = rpc.ring.Layout;
 const MockSignal = @import("mock_signal.zig").MockSignal;
 const fuzz_corpus = @import("fuzz_corpus.zig");
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const Limits = struct {
     const max_capacity = 48;
     /// Bytes on each side of the ring that nothing may touch.

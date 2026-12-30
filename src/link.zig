@@ -28,6 +28,14 @@ pub const Error = codec.Error || Transport.Error || error{
     NotReady,
 };
 
+/// True when two non-empty byte slices overlap in memory.
+pub fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return a_start < (b_start +| b.len) and b_start < (a_start +| a.len);
+}
+
 /// Encode `value` as one frame in `tx` and send it whole.
 pub fn post(
     link: Transport,
@@ -57,15 +65,20 @@ pub fn admit(link: Transport, payload: []const u8, tx: []u8) Error!u32 {
     return hello.caps;
 }
 
-/// The error a peer's fault frame stands for.
-pub fn refusal(payload: []const u8) Error {
-    const fault = codec.decode(envelope.Fault, payload) catch |err| return err;
+/// Map a decoded `Fault` payload to its session error.
+pub fn faultError(fault: envelope.Fault) Error {
     return switch (fault.code) {
         .version_mismatch => error.VersionMismatch,
         .bad_magic => error.BadMagic,
         .not_ready => error.NotReady,
         else => error.Rejected,
     };
+}
+
+/// The error a peer's fault frame stands for.
+pub fn refusal(payload: []const u8) Error {
+    const fault = codec.decode(envelope.Fault, payload) catch |err| return err;
+    return faultError(fault);
 }
 
 /// Reassembles frames from whatever pieces a transport delivers.

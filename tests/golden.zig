@@ -9,14 +9,6 @@ const testing = std.testing;
 const rpc = @import("fw_rpc");
 const messages = @import("messages.zig");
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 test "every message encodes to its golden frame, byte for byte" {
     inline for (messages.cases) |case| {
         const T = @TypeOf(case.value);

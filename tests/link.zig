@@ -10,14 +10,6 @@ const rpc = @import("fw_rpc");
 const messages = @import("messages.zig");
 const Blob = messages.Blob;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const max_frame = rpc.frame.maxSize(Blob);
 
 test "nothing on the wire is no frame" {
@@ -346,4 +338,39 @@ test "Inbox delivers valid frame before sticking on an immediately following ove
     const remaining = loop.b().poll();
     try testing.expectError(error.Oversize, inbox.next(loop.b()));
     try testing.expectEqual(remaining, loop.b().poll());
+}
+
+test "link.admit propagates LinkDown and BadMessage on fault send while preserving handshake error on LinkFull/NoSpace" {
+    const FaultWire = struct {
+        err: rpc.Transport.Error,
+        fn transport(self: *@This()) rpc.Transport {
+            return .{ .ctx = self, .vtable = &.{ .send = send, .receive = receive, .poll = poll } };
+        }
+        fn send(ctx: *anyopaque, _: []const u8) rpc.Transport.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.err;
+        }
+        fn receive(_: *anyopaque, _: []u8) rpc.Transport.Error!usize {
+            return 0;
+        }
+        fn poll(_: *anyopaque) usize {
+            return 0;
+        }
+    };
+
+    var payload_buf: [rpc.codec.maxSize(rpc.Hello)]u8 = undefined;
+    const bad_ver = try rpc.codec.encode(rpc.Hello, .{ .version = rpc.Protocol.version + 1, .caps = 0 }, &payload_buf);
+    var tx: [32]u8 = undefined;
+
+    var down_wire: FaultWire = .{ .err = error.LinkDown };
+    try testing.expectError(error.LinkDown, rpc.link.admit(down_wire.transport(), bad_ver, &tx));
+
+    var bad_wire: FaultWire = .{ .err = error.BadMessage };
+    try testing.expectError(error.BadMessage, rpc.link.admit(bad_wire.transport(), bad_ver, &tx));
+
+    var full_wire: FaultWire = .{ .err = error.LinkFull };
+    try testing.expectError(error.VersionMismatch, rpc.link.admit(full_wire.transport(), bad_ver, &tx));
+
+    var tiny_tx: [2]u8 = undefined;
+    try testing.expectError(error.VersionMismatch, rpc.link.admit(full_wire.transport(), bad_ver, &tiny_tx));
 }

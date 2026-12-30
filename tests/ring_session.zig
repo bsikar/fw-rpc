@@ -15,14 +15,6 @@ const Layout = rpc.ring.Layout;
 const Env = service.Env;
 const Method = service.Method;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const header = rpc.frame.Header.bytes;
 /// An `add` request on the wire: the header, an id, a method, a length and
 /// the two arguments.
@@ -77,13 +69,13 @@ fn Rig(comptime capacity: usize) type {
             const Client = service.Client;
             const Server = service.Server;
             const caps = service.caps;
-            self.client = Client.init(self.links[0].transport(), &self.client_rx, caps.client);
+            self.client = Client.init(self.links[0].transport(), &self.client_rx, caps.client) catch unreachable;
             self.server = Server.init(
                 self.links[1].transport(),
                 &self.server_rx,
                 &self.board,
                 caps.server,
-            );
+            ) catch unreachable;
         }
 
         fn open(self: *Self) !void {
@@ -320,8 +312,8 @@ test "a handler reply wider than server max_body answers with failed code instea
     var s_rx: [max_f]u8 = undefined;
     var tx: [max_f]u8 = undefined;
 
-    var client = SmallClient.init(loop.a(), &c_rx, 1);
-    var server = SmallServer.init(loop.b(), &s_rx, &svc, 1);
+    var client = try SmallClient.init(loop.a(), &c_rx, 1);
+    var server = try SmallServer.init(loop.b(), &s_rx, &svc, 1);
 
     try client.greet(&tx);
     try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));

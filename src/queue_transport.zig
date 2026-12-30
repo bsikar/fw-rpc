@@ -16,13 +16,20 @@ const std = @import("std");
 const Queue = @import("queue.zig").Queue;
 const Transport = @import("transport.zig").Transport;
 
-/// The used-length field at the front of every message.
-pub const Used = struct {
-    pub const Int = u16;
-    pub const bytes = @sizeOf(Int);
-};
+fn slicesOverlap(a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
+    const a_start = @intFromPtr(a.ptr);
+    const b_start = @intFromPtr(b.ptr);
+    return a_start < (b_start +| b.len) and b_start < (a_start +| a.len);
+}
 
 pub const QueueTransport = struct {
+    /// The used-length field at the front of every message.
+    pub const Used = struct {
+        pub const Int = u16;
+        pub const bytes = @sizeOf(Int);
+    };
+
     out: Queue,
     in: Queue,
     /// The message being built for `out`. Caller-owned.
@@ -43,10 +50,12 @@ pub const QueueTransport = struct {
         MessageTooBig,
         /// A scratch buffer is shorter than one message of its queue.
         BufferTooSmall,
+        /// `tx_message` and `rx_message` overlap in memory.
+        OverlappingBuffers,
     };
 
     /// `tx_message` and `rx_message` must each hold one message of `out` and
-    /// of `in`, and must outlive the transport.
+    /// of `in`, must not overlap, and must outlive the transport.
     pub fn init(
         out: Queue,
         in: Queue,
@@ -59,11 +68,14 @@ pub const QueueTransport = struct {
         }
         if (tx_message.len < out.message_bytes) return error.BufferTooSmall;
         if (rx_message.len < in.message_bytes) return error.BufferTooSmall;
+        const tx_slice = tx_message[0..out.message_bytes];
+        const rx_slice = rx_message[0..in.message_bytes];
+        if (slicesOverlap(tx_slice, rx_slice)) return error.OverlappingBuffers;
         return .{
             .out = out,
             .in = in,
-            .tx_message = tx_message[0..out.message_bytes],
-            .rx_message = rx_message[0..in.message_bytes],
+            .tx_message = tx_slice,
+            .rx_message = rx_slice,
         };
     }
 

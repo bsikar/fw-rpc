@@ -9,14 +9,6 @@ const testing = std.testing;
 const rpc = @import("fw_rpc");
 const MockQueue = @import("mock_queue.zig").MockQueue;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 /// Six-byte messages: a two-byte length and room for four.
 const message_bytes = 6;
 const depth = 4;
@@ -256,7 +248,7 @@ test "QueueTransport.init rejects MessageTooBig and accepts exact u16 room bound
     try testing.expectError(error.MessageTooSmall, rpc.QueueTransport.init(DummyQueue.make(1), DummyQueue.make(4), &tiny_buf, &tiny_buf));
     try testing.expectError(error.MessageTooSmall, rpc.QueueTransport.init(DummyQueue.make(4), DummyQueue.make(2), &tiny_buf, &tiny_buf));
 
-    const max_valid = @sizeOf(u16) + std.math.maxInt(u16);
+    const max_valid = rpc.QueueTransport.Used.bytes + std.math.maxInt(rpc.QueueTransport.Used.Int);
     var big_tx: [max_valid]u8 = undefined;
     var big_rx: [max_valid]u8 = undefined;
     try testing.expectError(
@@ -333,4 +325,74 @@ test "QueueTransport guards corrupted cursor invariants and saturating poll over
     var rx_buf: [6]u8 = undefined;
     var sat = try rpc.QueueTransport.init(MaxWaiting.queue(), MaxWaiting.queue(), &tx_buf, &rx_buf);
     try testing.expectEqual(std.math.maxInt(usize), sat.transport().poll());
+}
+
+test "QueueTransport.init rejects overlapping tx_message and rx_message buffers" {
+    var store: [64]u8 = undefined;
+    var q_out = MockQueue.init(&store, message_bytes);
+    var q_in = MockQueue.init(&store, message_bytes);
+    var shared: [message_bytes + 4]u8 = undefined;
+
+    try testing.expectError(
+        error.OverlappingBuffers,
+        rpc.QueueTransport.init(q_out.queue(), q_in.queue(), shared[0..message_bytes], shared[0..message_bytes]),
+    );
+    try testing.expectError(
+        error.OverlappingBuffers,
+        rpc.QueueTransport.init(q_out.queue(), q_in.queue(), shared[0..message_bytes], shared[2 .. 2 + message_bytes]),
+    );
+}
+
+test "QueueTransport supports asymmetric out and in message sizes" {
+    var out_store: [4 * 5]u8 = undefined; // 2-byte prefix + 3-byte room
+    var in_store: [4 * 10]u8 = undefined; // 2-byte prefix + 8-byte room
+    var q_out = MockQueue.init(&out_store, 5);
+    var q_in = MockQueue.init(&in_store, 10);
+    var tx_buf: [5]u8 = undefined;
+    var rx_buf: [10]u8 = undefined;
+
+    var qt = try rpc.QueueTransport.init(q_out.queue(), q_in.queue(), &tx_buf, &rx_buf);
+    const wire = qt.transport();
+
+    // 7 bytes split across 3 outbound messages (3 + 3 + 1).
+    try wire.send("abcdefg");
+    try testing.expectEqual(@as(usize, 3), q_out.count);
+
+    // 7 bytes arrive in a single 10-byte inbound message.
+    try q_in.inject(&.{ 7, 0, '1', '2', '3', '4', '5', '6', '7', 0 });
+    var got: [16]u8 = undefined;
+    try testing.expectEqualStrings("1234567", got[0..try wire.receive(&got)]);
+}
+
+test "QueueTransport handles QueueDown on send, mid-receive, and during reset" {
+    // 1. QueueDown on send sticks as LinkDown.
+    {
+        var end: End = .{};
+        try end.init();
+        end.out.down = true;
+        try testing.expectError(error.LinkDown, end.link.transport().send("hi"));
+        end.out.down = false;
+        try testing.expectError(error.LinkDown, end.link.transport().send("hi"));
+    }
+
+    // 2. QueueDown mid-receive delivers buffered good bytes first, then reports sticky LinkDown.
+    {
+        var end: End = .{};
+        try end.init();
+        const wire = end.link.transport();
+        try end.in.inject(&.{ 2, 0, 'o', 'k', 0, 0 });
+        try end.in.inject(&.{ 2, 0, 'n', 'o', 0, 0 });
+
+        var first: [1]u8 = undefined;
+        try testing.expectEqualStrings("o", first[0..try wire.receive(&first)]);
+        // Now mark inbound queue down; next receive still returns 'k' before failing on next pull.
+        end.in.down = true;
+        var rest: [4]u8 = undefined;
+        try testing.expectEqualStrings("k", rest[0..try wire.receive(&rest)]);
+        try testing.expectError(error.LinkDown, wire.receive(&rest));
+
+        // 3. reset() while queue is still down terminates cleanly without panicking or looping.
+        end.link.reset();
+        try testing.expectError(error.LinkDown, wire.receive(&rest));
+    }
 }

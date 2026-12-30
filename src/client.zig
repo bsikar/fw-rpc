@@ -21,6 +21,10 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
     return struct {
         const Self = @This();
         pub const Env = envelope.Envelope(max_body);
+        pub const InitError = error{
+            /// Receive buffer is smaller than `Env.max_frame`.
+            BufferTooSmall,
+        };
 
         /// One thing `poll` found. Slices point into the receive buffer and
         /// are valid until the next `poll`.
@@ -38,16 +42,40 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
         greeted: bool = false,
         /// The server's capabilities, once its hello has been accepted.
         peer_caps: ?u32 = null,
+        /// The decoded `Fault` frame that terminated this session, if any.
+        last_fault: ?envelope.Fault = null,
         pending: Pending(capacity) = .{},
 
-        /// `rx` holds frames as they arrive and must outlive the client.
-        pub fn init(wire: Transport, rx: []u8, caps: u32) Self {
+        /// `rx` holds frames as they arrive, must be at least `Env.max_frame`
+        /// bytes, and must outlive the client.
+        pub fn init(wire: Transport, rx: []u8, caps: u32) InitError!Self {
+            if (rx.len < Env.max_frame) return error.BufferTooSmall;
             return .{ .wire = wire, .inbox = .{ .buf = rx }, .caps = caps };
+        }
+
+        /// True once the handshake has completed and no `Fault` has closed it.
+        pub fn isReady(self: *const Self) bool {
+            return self.peer_caps != null;
+        }
+
+        /// Number of requests currently waiting for responses.
+        pub fn pendingCount(self: *const Self) usize {
+            return self.pending.count();
+        }
+
+        /// Drop an in-flight request slot by `id` (returns `true` if removed).
+        pub fn cancel(self: *Self, id: u32) bool {
+            return self.pending.remove(id);
+        }
+
+        /// The decoded `Fault` frame that closed this session, if any.
+        pub fn lastFault(self: *const Self) ?envelope.Fault {
+            return self.last_fault;
         }
 
         /// Open the session. The server's answer arrives through `poll`.
         pub fn greet(self: *Self, tx: []u8) Error!void {
-            if (self.greeted or self.peer_caps != null) return error.Unexpected;
+            if (self.greeted or self.peer_caps != null or self.last_fault != null) return error.Unexpected;
             try link.post(self.wire, envelope.Hello, Kind.hello, .{ .caps = self.caps }, tx);
             self.greeted = true;
         }
@@ -72,7 +100,8 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
         /// Send a request whose arguments are already encoded, and return its
         /// id. `waiter` comes back with the response.
         ///
-        /// A request that could not be sent holds no slot.
+        /// A request that could not be sent holds no slot. `args` must not
+        /// overlap `tx`.
         pub fn callBytes(
             self: *Self,
             method: u16,
@@ -81,6 +110,7 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
             tx: []u8,
         ) Error!u32 {
             if (self.peer_caps == null) return error.NotReady;
+            if (link.slicesOverlap(args, tx)) return error.BadMessage;
             const id = try self.pending.add(waiter);
             errdefer _ = self.pending.remove(id);
 
@@ -91,12 +121,14 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
 
         /// Take one frame off the transport, or null if none is complete.
         ///
-        /// `tx` is used only to tell a server its hello was not acceptable.
+        /// `tx` is used only to tell a server its hello was not acceptable and
+        /// must not overlap `rx`.
         pub fn poll(self: *Self, tx: []u8) Error!?Incoming {
+            if (link.slicesOverlap(self.inbox.buf, tx)) return error.BadMessage;
             const got = try self.inbox.next(self.wire) orelse return null;
             switch (got.kind) {
                 Kind.hello => {
-                    if (!self.greeted or self.peer_caps != null) return error.Unexpected;
+                    if (!self.greeted or self.peer_caps != null or self.last_fault != null) return error.Unexpected;
                     const caps = try link.admit(self.wire, got.payload, tx);
                     self.peer_caps = caps;
                     return .{ .ready = caps };
@@ -115,7 +147,12 @@ pub fn Client(comptime capacity: usize, comptime max_body: usize) type {
                     if (self.peer_caps == null) return error.NotReady;
                     return .{ .event = try codec.decode(Env.Event, got.payload) };
                 },
-                Kind.fault => return link.refusal(got.payload),
+                Kind.fault => {
+                    const fault = try codec.decode(envelope.Fault, got.payload);
+                    self.last_fault = fault;
+                    self.peer_caps = null;
+                    return link.faultError(fault);
+                },
                 else => return error.Unexpected,
             }
         }

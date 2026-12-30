@@ -14,14 +14,6 @@ const Env = service.Env;
 const Method = service.Method;
 const Rig = service.Rig;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const version_two: rpc.Hello = .{ .version = rpc.Protocol.version + 1, .caps = 0 };
 
 /// The next frame the server put on the wire, read as the client would.
@@ -304,7 +296,7 @@ test "callBytes rolls back pending slot cleanly when transport write fails" {
     var wire: FailWire = .{};
     var rx: [64]u8 = undefined;
     var tx: [64]u8 = undefined;
-    var client = rpc.Client(2, 32).init(wire.transport(), &rx, 1);
+    var client = try rpc.Client(2, 32).init(wire.transport(), &rx, 1);
     client.peer_caps = 1;
 
     try testing.expectError(error.LinkDown, client.callBytes(1, "abc", 7, &tx));
@@ -333,10 +325,10 @@ test "server does not mark peer_caps ready when sending its hello reply fails" {
     try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
     try testing.expectEqual(null, rig.server.peer_caps);
 
-    // A subsequent valid handshake with a full tx buffer succeeds cleanly.
-    try rig.toServer(rpc.Hello, rpc.Kind.hello, .{ .caps = service.caps.client });
+    // Retrying with a full tx buffer consumes the unread Hello without client re-sending.
     try testing.expectEqual(rpc.Step.greeted, try rig.server.poll(&rig.tx));
     try testing.expectEqual(service.caps.client, rig.server.peer_caps orelse return error.TestUnexpectedResult);
+    try testing.expectEqual(rpc.Step.idle, try rig.server.poll(&rig.tx));
 }
 
 test "client request id wraps across u32 max while skipping in-flight ids" {
@@ -467,8 +459,8 @@ test "Client.call, Server.run, and Server.emit encode directly into tx without s
     var tx: [BigEnv.max_frame]u8 = undefined;
     var ctx: Ctx = .{};
 
-    var client = BigClient.init(loop.a(), &client_rx, 1);
-    var server = BigServer.init(loop.b(), &server_rx, &ctx, 2);
+    var client = try BigClient.init(loop.a(), &client_rx, 1);
+    var server = try BigServer.init(loop.b(), &server_rx, &ctx, 2);
     try client.greet(&tx);
     try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
     try testing.expectEqual(@as(u32, 2), ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).ready);
@@ -500,8 +492,8 @@ test "server recovers cleanly from transient LinkFull on Hello without client re
     };
     var rig: SmallRig = .{};
     rig.loop = rpc.Loopback.init(&rig.a_to_b, &rig.b_to_a);
-    rig.client = service.Client.init(rig.loop.a(), &rig.c_rx, service.caps.client);
-    rig.server = service.Server.init(rig.loop.b(), &rig.s_rx, &rig.board, service.caps.server);
+    rig.client = try service.Client.init(rig.loop.a(), &rig.c_rx, service.caps.client);
+    rig.server = try service.Server.init(rig.loop.b(), &rig.s_rx, &rig.board, service.caps.server);
 
     try rig.client.greet(&rig.tx);
     // Occupy 4 bytes in server->client wire so 16-byte Hello reply hits LinkFull.
@@ -636,8 +628,8 @@ test "wire zero Code is rejected on client and handler zero Code maps to failed"
     var s_rx: [Env.max_frame]u8 = undefined;
     var tx: [Env.max_frame]u8 = undefined;
     var svc: ZeroSvc = .{};
-    var client = rpc.Client(2, 32).init(loop.a(), &c_rx, 1);
-    var server = ZeroServer.init(loop.b(), &s_rx, &svc, 2);
+    var client = try rpc.Client(2, 32).init(loop.a(), &c_rx, 1);
+    var server = try ZeroServer.init(loop.b(), &s_rx, &svc, 2);
 
     try client.greet(&tx);
     try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
@@ -680,8 +672,8 @@ test "zero-capacity Client and empty-route Server handshake, emit events, and re
     var s_rx: [Env.max_frame]u8 = undefined;
     var tx: [Env.max_frame]u8 = undefined;
 
-    var client = EventOnlyClient.init(loop.a(), &c_rx, 1);
-    var server = EmptyServer.init(loop.b(), &s_rx, &board, 2);
+    var client = try EventOnlyClient.init(loop.a(), &c_rx, 1);
+    var server = try EmptyServer.init(loop.b(), &s_rx, &board, 2);
 
     try client.greet(&tx);
     try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
@@ -703,4 +695,252 @@ test "zero-capacity Client and empty-route Server handshake, emit events, and re
     const dec = try rpc.codec.decode(Env.Response, got.payload);
     try testing.expectEqual(@as(u32, 5), dec.id);
     try testing.expectEqual(rpc.Code.unknown_method, dec.result.err);
+}
+
+test "Server.run maps handler .ok BadTag encoding failure to .err = .failed without leaking Pending slot" {
+    const BadReply = struct { code: rpc.Code };
+    const BadTagSvc = struct {
+        calls: u32 = 0,
+        fn badOk(self: *@This(), _: messages.Empty) rpc.Outcome(BadReply) {
+            self.calls += 1;
+            return .{ .ok = .{ .code = @fromBackingInt(0) } };
+        }
+    };
+    const BadTagServer = rpc.Server(BadTagSvc, 32, .{.{ @as(u16, 1), BadTagSvc.badOk }});
+    var wires: [2][256]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var c_rx: [Env.max_frame]u8 = undefined;
+    var s_rx: [Env.max_frame]u8 = undefined;
+    var tx: [Env.max_frame]u8 = undefined;
+    var svc: BadTagSvc = .{};
+    var client = try rpc.Client(2, 32).init(loop.a(), &c_rx, 1);
+    var server: BadTagServer = undefined;
+    try server.initInPlace(loop.b(), &s_rx, &svc, 2);
+
+    try client.greet(&tx);
+    try testing.expectEqual(rpc.Step.greeted, try server.poll(&tx));
+    _ = (try client.poll(&tx)) orelse return error.TestUnexpectedResult;
+
+    // Normal tx: server responds with .err = .failed and client frees its Pending slot.
+    const id1 = try client.call(messages.Empty, 1, .{}, 10, &tx);
+    try testing.expectEqual(rpc.Step.answered, try server.poll(&tx));
+    const r1 = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id1, r1.id);
+    try testing.expectEqual(rpc.Code.failed, r1.result.err);
+    try testing.expectEqual(@as(usize, 0), client.pendingCount());
+
+    // Tiny tx: server stages the fallback .err = .failed reply and flushes cleanly via flush().
+    const id2 = try client.call(messages.Empty, 1, .{}, 20, &tx);
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, server.poll(&tiny_tx));
+    try testing.expect(server.hasStaged());
+    try testing.expect(try server.flush());
+    try testing.expect(!server.hasStaged());
+    try testing.expect(!(try server.flush()));
+    const r2 = ((try client.poll(&tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id2, r2.id);
+    try testing.expectEqual(rpc.Code.failed, r2.result.err);
+    try testing.expectEqual(@as(usize, 0), client.pendingCount());
+    try testing.expectEqual(@as(u32, 2), svc.calls);
+}
+
+test "Server stages .err and oversize-fallback .failed replies and exposes hasStaged/flush" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+
+    // 1. Handler .err reply under NoSpace stages and flushes via flush().
+    const id_err = try rig.client.call(messages.Empty, Method.refuse, .{}, 1, &rig.tx);
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try testing.expect(rig.server.hasStaged());
+    try testing.expectEqual(@as(u32, 1), rig.board.calls);
+    try testing.expect(try rig.server.flush());
+    try testing.expect(!rig.server.hasStaged());
+    const r_err = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id_err, r_err.id);
+    try testing.expectEqual(service.busy, r_err.result.err);
+
+    // 2. Handler oversize .ok reply fallback (.failed) under LinkFull stages and flushes via flush().
+    const id_over = try rig.client.call(messages.Empty, Method.overrun, .{}, 2, &rig.tx);
+    const filler: [16]u8 = @splat(0xEE);
+    while (rig.loop.b().send(&filler)) |_| {} else |_| {}
+    while (rig.loop.b().send("x")) |_| {} else |_| {}
+
+    try testing.expectError(error.LinkFull, rig.server.poll(&rig.tx));
+    try testing.expect(rig.server.hasStaged());
+    try testing.expectError(error.LinkFull, rig.server.flush());
+    try testing.expect(rig.server.hasStaged());
+
+    var drain: [64]u8 = undefined;
+    while (try rig.loop.a().receive(&drain) != 0) {}
+    try testing.expect(try rig.server.flush());
+    try testing.expect(!rig.server.hasStaged());
+    const r_over = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id_over, r_over.id);
+    try testing.expectEqual(rpc.Code.failed, r_over.result.err);
+}
+
+test "Server.emit failing after flushing staged_tx does not re-stage or duplicate response" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+
+    const id = try rig.client.call(service.Add, Method.add, .{ .a = 2, .b = 3 }, 5, &rig.tx);
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, rig.server.poll(&tiny_tx));
+    try testing.expect(rig.server.hasStaged());
+
+    // emit() flushes staged_tx successfully, then fails encoding event into tiny_tx -> NoSpace.
+    // staged_tx must remain cleared so response is delivered exactly once.
+    try testing.expectError(error.NoSpace, rig.server.emit(service.Sum, 7, .{ .sum = 9 }, &tiny_tx));
+    try testing.expect(!rig.server.hasStaged());
+
+    const resp = ((try rig.client.poll(&rig.tx)) orelse return error.TestUnexpectedResult).response;
+    try testing.expectEqual(id, resp.id);
+    try testing.expectEqual(@as(u32, 5), (try rpc.codec.decode(service.Sum, resp.result.ok)).sum);
+    try testing.expectEqual(@as(?service.Client.Incoming, null), try rig.client.poll(&rig.tx));
+}
+
+test "pre-handshake Server.serve propagates LinkDown and BadMessage from fault reply" {
+    const FaultWire = struct {
+        send_err: rpc.Transport.Error,
+        in_bytes: []const u8,
+        pos: usize = 0,
+        fn transport(self: *@This()) rpc.Transport {
+            return .{ .ctx = self, .vtable = &.{ .send = send, .receive = receive, .poll = poll } };
+        }
+        fn send(ctx: *anyopaque, _: []const u8) rpc.Transport.Error!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.send_err;
+        }
+        fn receive(ctx: *anyopaque, into: []u8) rpc.Transport.Error!usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const rem = self.in_bytes.len - self.pos;
+            const n = @min(into.len, rem);
+            @memcpy(into[0..n], self.in_bytes[self.pos .. self.pos + n]);
+            self.pos += n;
+            return n;
+        }
+        fn poll(ctx: *anyopaque) usize {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.in_bytes.len - self.pos;
+        }
+    };
+
+    var req_buf: [Env.max_frame]u8 = undefined;
+    const req_frame = try rpc.frame.encode(Env.Request, rpc.Kind.request, .{ .id = 1, .method = Method.add, .args = "" }, &req_buf);
+    var s_rx: [Env.max_frame]u8 = undefined;
+    var tx: [Env.max_frame]u8 = undefined;
+    var board: service.Board = .{};
+
+    for ([_]rpc.Transport.Error{ error.LinkDown, error.BadMessage }) |fatal| {
+        var wire: FaultWire = .{ .send_err = fatal, .in_bytes = req_frame };
+        var server = try service.Server.init(wire.transport(), &s_rx, &board, 1);
+        try testing.expectError(fatal, server.poll(&tx));
+    }
+}
+
+test "Client.call and callBytes roll back Pending slot on encode errors (Oversize, NoSpace, BadTag)" {
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+
+    // Oversize via call()
+    const Huge = struct {
+        data: []const u8,
+        pub const max_len = .{ .data = Env.Request.max_len.args + 8 };
+    };
+    const big_slice: [Env.Request.max_len.args + 1]u8 = @splat('A');
+    try testing.expectError(error.Oversize, rig.client.call(Huge, Method.echo, .{ .data = &big_slice }, 1, &rig.tx));
+    try testing.expectEqual(@as(usize, 0), rig.client.pendingCount());
+
+    // NoSpace via call()
+    var tiny_tx: [4]u8 = undefined;
+    try testing.expectError(error.NoSpace, rig.client.call(service.Add, Method.add, .{ .a = 1, .b = 2 }, 2, &tiny_tx));
+    try testing.expectEqual(@as(usize, 0), rig.client.pendingCount());
+
+    // BadTag via call()
+    const CodeArg = struct { code: rpc.Code };
+    try testing.expectError(error.BadTag, rig.client.call(CodeArg, Method.add, .{ .code = @fromBackingInt(0) }, 3, &rig.tx));
+    try testing.expectEqual(@as(usize, 0), rig.client.pendingCount());
+
+    // Oversize & NoSpace via callBytes()
+    try testing.expectError(error.Oversize, rig.client.callBytes(Method.echo, &big_slice, 4, &rig.tx));
+    try testing.expectEqual(@as(usize, 0), rig.client.pendingCount());
+    try testing.expectError(error.NoSpace, rig.client.callBytes(Method.echo, "hi", 5, &tiny_tx));
+    try testing.expectEqual(@as(usize, 0), rig.client.pendingCount());
+}
+
+test "Kind.fault invalidates peer_caps, preserves Fault.version, and blocks further traffic" {
+    // Client receives Fault on open session.
+    {
+        var rig: Rig = undefined;
+        rig.init();
+        try rig.open();
+        try testing.expect(rig.client.isReady());
+        try testing.expectEqual(@as(?rpc.Fault, null), rig.client.lastFault());
+
+        try rig.toClient(rpc.Fault, rpc.Kind.fault, .{ .code = .version_mismatch, .version = 7 });
+        try testing.expectError(error.VersionMismatch, rig.client.poll(&rig.tx));
+        try testing.expect(!rig.client.isReady());
+        try testing.expectEqual(@as(?u32, null), rig.client.peer_caps);
+        const f = rig.client.lastFault() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(rpc.Code.version_mismatch, f.code);
+        try testing.expectEqual(@as(u16, 7), f.version);
+
+        // Further calls fail with NotReady and re-greet fails with Unexpected.
+        try testing.expectError(error.NotReady, rig.client.call(service.Add, Method.add, .{ .a = 1, .b = 2 }, 0, &rig.tx));
+        try testing.expectError(error.Unexpected, rig.client.greet(&rig.tx));
+    }
+
+    // Server receives Fault on open session.
+    {
+        var rig: Rig = undefined;
+        rig.init();
+        try rig.open();
+        try testing.expect(rig.server.isReady());
+
+        try rig.toServer(rpc.Fault, rpc.Kind.fault, .{ .code = .bad_magic, .version = 9 });
+        try testing.expectError(error.BadMagic, rig.server.poll(&rig.tx));
+        try testing.expect(!rig.server.isReady());
+        const f = rig.server.lastFault() orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(rpc.Code.bad_magic, f.code);
+        try testing.expectEqual(@as(u16, 9), f.version);
+
+        try testing.expectError(error.NotReady, rig.server.emit(service.Sum, 1, .{ .sum = 1 }, &rig.tx));
+        try rig.toServer(rpc.Hello, rpc.Kind.hello, .{ .caps = service.caps.client });
+        try testing.expectError(error.Unexpected, rig.server.poll(&rig.tx));
+    }
+}
+
+test "Client.init and Server.init/initInPlace reject undersized rx buffers and sessions reject aliased rx/tx" {
+    var wires: [2][128]u8 = undefined;
+    var loop = rpc.Loopback.init(&wires[0], &wires[1]);
+    var board: service.Board = .{};
+    var small_rx: [Env.max_frame - 1]u8 = undefined;
+    var exact_rx: [Env.max_frame]u8 = undefined;
+
+    try testing.expectError(error.BufferTooSmall, service.Client.init(loop.a(), &small_rx, 1));
+    try testing.expectError(error.BufferTooSmall, service.Server.init(loop.b(), &small_rx, &board, 2));
+    var srv: service.Server = undefined;
+    try testing.expectError(error.BufferTooSmall, srv.initInPlace(loop.b(), &small_rx, &board, 2));
+
+    _ = try service.Client.init(loop.a(), &exact_rx, 1);
+    try srv.initInPlace(loop.b(), &exact_rx, &board, 2);
+
+    // Aliased rx/tx in poll() and args/tx in callBytes() are refused as BadMessage.
+    var rig: Rig = undefined;
+    rig.init();
+    try rig.open();
+    try testing.expectError(error.BadMessage, rig.server.poll(&rig.server_rx));
+    try testing.expectError(error.BadMessage, rig.client.poll(&rig.client_rx));
+    try testing.expectError(error.BadMessage, rig.client.callBytes(Method.echo, rig.tx[0..4], 1, &rig.tx));
+
+    // Client.cancel helper releases an in-flight slot cleanly.
+    const id = try rig.client.call(service.Add, Method.add, .{ .a = 1, .b = 2 }, 9, &rig.tx);
+    try testing.expectEqual(@as(usize, 1), rig.client.pendingCount());
+    try testing.expect(rig.client.cancel(id));
+    try testing.expectEqual(@as(usize, 0), rig.client.pendingCount());
+    try testing.expect(!rig.client.cancel(id));
 }

@@ -12,14 +12,6 @@ const rpc = @import("fw_rpc");
 const ipc = rpc.ipc;
 const Layout = rpc.ring.Layout;
 
-comptime {
-    _ = @import("messages.zig");
-    _ = @import("mock_queue.zig");
-    _ = @import("mock_signal.zig");
-    _ = @import("service.zig");
-    _ = @import("fuzz_corpus.zig");
-}
-
 const FakeFifo = struct {
     words: [ipc.ChannelGeom.fifo_depth]u32 = @splat(0),
     rd: usize = 0,
@@ -183,10 +175,10 @@ const DualRig = struct {
     }
 
     fn startSessions(self: *DualRig) void {
-        self.m85_client = ClientT.init(self.m85_p0.transport(), &self.m85_client_rx, 1);
-        self.m33_server = M33ServerT.init(self.m33_p0.transport(), &self.m33_server_rx, &self.m33_svc, 1);
-        self.m33_client = ClientT.init(self.m33_p1.transport(), &self.m33_client_rx, 2);
-        self.m85_server = M85ServerT.init(self.m85_p1.transport(), &self.m85_server_rx, &self.m85_svc, 2);
+        self.m85_client = ClientT.init(self.m85_p0.transport(), &self.m85_client_rx, 1) catch unreachable;
+        self.m33_server = M33ServerT.init(self.m33_p0.transport(), &self.m33_server_rx, &self.m33_svc, 1) catch unreachable;
+        self.m33_client = ClientT.init(self.m33_p1.transport(), &self.m33_client_rx, 2) catch unreachable;
+        self.m85_server = M85ServerT.init(self.m85_p1.transport(), &self.m85_server_rx, &self.m85_svc, 2) catch unreachable;
     }
 
     fn openBoth(self: *DualRig) !void {
