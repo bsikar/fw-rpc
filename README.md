@@ -61,6 +61,8 @@ zig build test --summary all
 zig build test -Doptimize=ReleaseSafe --summary all && zig build check-freestanding
 ```
 
+Part of the [RA8 ecosystem](https://github.com/search?q=user%3Absikar+topic%3Ara8&type=repositories).
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
