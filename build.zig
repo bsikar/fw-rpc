@@ -9,7 +9,7 @@ const std = @import("std");
 
 pub fn build(b: *std.Build) void {
     const module = b.addModule("fw_rpc", .{
-        .root_source_file = b.path("src/fw_rpc.zig"),
+        .root_source_file = b.path("src/root.zig"),
     });
     if (b.dep_prefix.len != 0) return;
 
@@ -19,7 +19,7 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Zig fw_rpc tests");
 
     const unit_module = b.createModule(.{
-        .root_source_file = b.path("src/fw_rpc.zig"),
+        .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
