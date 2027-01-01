@@ -1,6 +1,6 @@
 {
   "test_roots": [
-    "src/fw_rpc.zig",
+    "src/root.zig",
     "tests/codec.zig",
     "tests/frame.zig",
     "tests/golden.zig",
@@ -27,7 +27,7 @@
     "src/pending.zig",
     "src/queue.zig",
     "src/queue_transport.zig",
-    "src/fw_rpc.zig",
+    "src/root.zig",
     "src/ring.zig",
     "src/ring_transport.zig",
     "src/server.zig",

@@ -9,7 +9,7 @@ Freestanding, zero-heap Zig RPC core shared by [bsikar/ra8-firmware](https://git
 ## Usage
 
 ```bash
-zig fetch --save https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.2.tar.gz
+zig fetch --save https://github.com/bsikar/fw-rpc/archive/refs/tags/v0.1.3.tar.gz
 ```
 
 ```zig
